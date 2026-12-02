@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.36.2] - 2026-12-02
+
+### Bug Fixes
+
+- **deps**: Bump self_update to clear RUSTSEC-2026-0620 ([`bc6431f`](https://github.com/jrollin/cartog/commit/bc6431feeb907bcb1004e3a37e404f4a9699eda4))
+
+### Build
+
+- **deps**: Bump taiki-e/install-action ([`108ea98`](https://github.com/jrollin/cartog/commit/108ea98a9acab0b7a590d0b2b91f175e17372969))
+
 ## [0.36.1] - 2026-11-26
 
 ### Bug Fixes
