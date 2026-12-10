@@ -385,7 +385,8 @@ pub const LEGACY_DB_FILE: &str = ".cartog.db";
 /// to every on-disk connection.
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
 
-/// Bytes the `-wal` sidecar is truncated to after a checkpoint (SQLite default: unbounded).
+/// Bytes the `-wal` sidecar is truncated to when a write resets it after a checkpoint
+/// (SQLite default: never truncated).
 ///
 /// Sized above a typical index transaction so steady-state passes don't regrow it each time.
 pub(crate) const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;

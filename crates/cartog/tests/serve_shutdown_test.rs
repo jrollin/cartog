@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -84,11 +84,11 @@ fn wait_for(path: &Path, timeout: Duration) -> bool {
     false
 }
 
-fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<Duration> {
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<(Duration, ExitStatus)> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if child.try_wait().expect("poll serve").is_some() {
-            return Some(start.elapsed());
+        if let Some(status) = child.try_wait().expect("poll serve") {
+            return Some((start.elapsed(), status));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -158,7 +158,12 @@ fn serve_exits_promptly_on_sigterm_with_a_blocking_index_in_flight() {
         let _ = child.kill();
     }
     let _ = child.wait();
-    let elapsed = exited.expect("serve never exited after SIGTERM");
+    let (elapsed, status) = exited.expect("serve never exited after SIGTERM");
+    // Death by the signal's default action would also be "timely".
+    assert!(
+        status.success(),
+        "serve must exit cleanly on SIGTERM, got {status}"
+    );
     assert!(
         elapsed < bound,
         "serve took {elapsed:?} to exit after SIGTERM (bound {bound:?}): \

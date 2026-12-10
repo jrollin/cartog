@@ -102,15 +102,18 @@ APPLY_MARKER_FILE="$SESSION_LOG_DIR/apply-in-progress"
 # Line 1 "project: <root>" names the failing project (the banner may show in
 # another one); a self-update failure or a file from an older plugin has none.
 if [ -f "$LAST_ERROR_FILE" ]; then
-    _err_project="$(sed -n '1s/^project: //p' "$LAST_ERROR_FILE" 2>/dev/null)" || _err_project=""
-    if [ -n "$_err_project" ]; then
+    # One read: another session may rewrite the file between two.
+    _err_record="$(cat "$LAST_ERROR_FILE" 2>/dev/null)" || _err_record=""
+    rm -f "$LAST_ERROR_FILE" || true
+    _err_first="${_err_record%%$'\n'*}"
+    _err_project="${_err_first#project: }"
+    if [ "$_err_first" != "$_err_project" ] && [ -n "$_err_project" ]; then
         echo "Previous cartog background task failed (project: $_err_project):"
-        sed '1d' "$LAST_ERROR_FILE" 2>/dev/null || true
+        case "$_err_record" in *$'\n'*) printf '%s\n' "${_err_record#*$'\n'}" ;; esac
     else
         echo "Previous cartog background task failed:"
-        cat "$LAST_ERROR_FILE" 2>/dev/null || true
+        [ -z "$_err_record" ] || printf '%s\n' "$_err_record"
     fi
-    rm -f "$LAST_ERROR_FILE" || true
 fi
 
 # F1b: surface (and clear) a completed deferred update from the last session.
