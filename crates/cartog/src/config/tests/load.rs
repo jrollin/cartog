@@ -215,13 +215,84 @@ fn test_resolve_fallback_when_no_config_and_no_git() {
     );
 }
 
+/// A real repo's `.git` directory always carries `HEAD`.
+fn make_git_root(dir: &Path) {
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+/// Run `f` with the process cwd set to `dir`, restoring it afterwards.
+fn with_cwd<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let original = std::env::current_dir().unwrap();
+    std::env::set_current_dir(dir).unwrap();
+    let out = f();
+    std::env::set_current_dir(original).unwrap();
+    out
+}
+
+fn default_db_at(root: &Path) -> PathBuf {
+    root.canonicalize()
+        .unwrap()
+        .join(cartog_db::DB_DIR)
+        .join(cartog_db::DB_FILENAME)
+}
+
+#[test]
+#[serial]
+fn a_git_dir_without_head_is_not_a_repo_root() {
+    let dir = tempfile::TempDir::new().unwrap();
+    make_git_root(dir.path());
+    // Leftover hooks-only `.git`: no HEAD, so not a repository.
+    let stray = dir.path().join("workspace");
+    fs::create_dir_all(stray.join(".git").join("hooks")).unwrap();
+    let cwd = stray.join("sub");
+    fs::create_dir(&cwd).unwrap();
+
+    let result = with_cwd(&cwd, || resolve_db_path(None, &CartogConfig::default()));
+
+    assert_eq!(result, default_db_at(dir.path()));
+}
+
+#[test]
+#[serial]
+fn a_git_file_marks_a_repo_root() {
+    let dir = tempfile::TempDir::new().unwrap();
+    make_git_root(dir.path());
+    // Worktrees and submodules carry a `.git` file pointing at the real gitdir.
+    let worktree = dir.path().join("wt");
+    fs::create_dir(&worktree).unwrap();
+    fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+    let cwd = worktree.join("sub");
+    fs::create_dir(&cwd).unwrap();
+
+    let result = with_cwd(&cwd, || resolve_db_path(None, &CartogConfig::default()));
+
+    assert_eq!(result, default_db_at(&worktree));
+}
+
+#[test]
+#[serial]
+fn config_lookup_walks_past_a_git_dir_without_head() {
+    let dir = tempfile::TempDir::new().unwrap();
+    make_git_root(dir.path());
+    fs::write(dir.path().join(CONFIG_FILENAME), "").unwrap();
+    let stray = dir.path().join("workspace");
+    fs::create_dir_all(stray.join(".git").join("hooks")).unwrap();
+
+    let load = with_cwd(&stray, load_config);
+
+    assert!(
+        matches!(load, ConfigLoad::Loaded { .. }),
+        "the outer repo's config must be found past a HEAD-less .git"
+    );
+}
+
 #[test]
 #[serial]
 fn test_resolve_git_root_detection() {
     let dir = tempfile::TempDir::new().unwrap();
     let canonical_root = dir.path().canonicalize().unwrap();
-    let git_dir = dir.path().join(".git");
-    std::fs::create_dir(&git_dir).unwrap();
+    make_git_root(dir.path());
     let subdir = dir.path().join("subdir");
     std::fs::create_dir(&subdir).unwrap();
 
@@ -244,7 +315,7 @@ fn test_resolve_git_root_detection() {
 fn test_resolve_prefers_new_layout_over_legacy() {
     let dir = tempfile::TempDir::new().unwrap();
     let canonical_root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    make_git_root(dir.path());
     // Both files exist — new layout wins.
     std::fs::create_dir(dir.path().join(cartog_db::DB_DIR)).unwrap();
     std::fs::write(
@@ -274,7 +345,7 @@ fn test_resolve_prefers_new_layout_over_legacy() {
 fn test_resolve_falls_back_to_legacy_db_file() {
     let dir = tempfile::TempDir::new().unwrap();
     let canonical_root = dir.path().canonicalize().unwrap();
-    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    make_git_root(dir.path());
     // Only legacy file exists — picks it up (and warns once).
     std::fs::write(dir.path().join(cartog_db::LEGACY_DB_FILE), b"").unwrap();
 

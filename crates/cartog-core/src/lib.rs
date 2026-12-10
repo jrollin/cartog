@@ -476,6 +476,16 @@ pub fn symbol_id(
     }
 }
 
+/// Whether `dir` is a git repository root.
+///
+/// A `.git` file (worktree, submodule) counts; a `.git` directory only with a
+/// `HEAD`, since a leftover hooks-only `.git` would swallow a whole workspace.
+#[must_use]
+pub fn is_git_root(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file() || git.join("HEAD").is_file()
+}
+
 /// Map file extension to language name.
 #[must_use]
 pub fn detect_language(path: &Path) -> Option<&'static str> {
@@ -509,6 +519,26 @@ pub fn detect_language(path: &Path) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_git_dir_needs_head_to_be_a_root_but_a_git_file_does_not() {
+        let tmp = std::env::temp_dir().join(format!("cartog-core-gitroot-{}", std::process::id()));
+        let (stray, repo, worktree) = (tmp.join("stray"), tmp.join("repo"), tmp.join("wt"));
+        std::fs::create_dir_all(stray.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /elsewhere\n").unwrap();
+
+        let seen = [
+            is_git_root(&stray),
+            is_git_root(&repo),
+            is_git_root(&worktree),
+        ];
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        assert_eq!(seen, [false, true, true]);
+    }
 
     #[test]
     fn compact_clears_drop_set_keeps_signature() {

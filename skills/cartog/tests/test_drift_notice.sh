@@ -203,6 +203,17 @@ test_configured_by_toml_at_git_root_from_subdir() {
     teardown
 }
 
+test_configured_by_toml_past_a_git_dir_without_head() {
+    echo "TEST: .cartog.toml above a HEAD-less .git dir is found (a stray .git is not a root)"
+    setup
+    mkdir -p "$TEST_DIR/workdir/child/.git/hooks"
+    create_mock_cartog "0.29.0"
+    local out
+    out=$( (export PATH="$TEST_DIR/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export HOME="$TEST_DIR/home"; cd "$TEST_DIR/workdir/child"; bash "$NOTICE_SCRIPT" 2>&1 </dev/null) )
+    assert_contains "walks past the HEAD-less .git" "is older than the cartog plugin" "$out"
+    teardown
+}
+
 test_configured_by_auto_init_env() {
     echo "TEST: CARTOG_AUTO_INIT grants the gate without toml or DB"
     setup
@@ -443,6 +454,8 @@ echo ""
 test_configured_by_existing_db_without_toml
 echo ""
 test_configured_by_toml_at_git_root_from_subdir
+echo ""
+test_configured_by_toml_past_a_git_dir_without_head
 echo ""
 test_configured_by_auto_init_env
 echo ""

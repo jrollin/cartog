@@ -162,6 +162,7 @@ elif [ "\$1" = "rag" ] && [ "\$2" = "setup" ]; then
     if [ -n "$rag_setup_stderr" ]; then echo "$rag_setup_stderr" >&2; fi
     exit $rag_setup_exit
 elif [ "\$1" = "rag" ] && [ "\$2" = "index" ]; then
+    echo "\${CARTOG_PROGRESS-unset}" > "$TEST_DIR/rag-index-progress"
     sleep 0.1
     exit 0
 elif [ "\$1" = "self" ] && [ "\$2" = "update" ] && [ "\$3" = "--help" ]; then
@@ -207,6 +208,7 @@ cat > "$TEST_DIR/bin/cartog" <<INNER
 #!/usr/bin/env bash
 if [ "\\\$1" = "--version" ]; then echo "cartog $installed_version"; exit 0; fi
 echo "\\\$@" >> "$CARTOG_TEST_LOG"
+if [ "\\\$1" = "index" ]; then echo "\\\${CARTOG_PROGRESS-unset}" > "$TEST_DIR/install-index-progress"; fi
 if [ "\\\$1" = "rag" ] && [ "\\\$2" = "index" ]; then sleep 0.1; fi
 exit 0
 INNER
@@ -223,7 +225,7 @@ restore_install_sh() {
 }
 
 run_ensure_indexed() {
-    local workdir="$TEST_DIR/workdir"
+    local workdir="${1:-$TEST_DIR/workdir}"
     mkdir -p "$workdir"
     (
         # Hermetic PATH: only the test bin + minimal system core (for stat/date/sed/etc.).
@@ -419,6 +421,7 @@ test_last_error_surfaces_next_session() {
     setup
     create_mock_cartog "0.14.1"
     mkdir -p "$CARTOG_LOG_DIR"
+    # Legacy format (older plugin): no "project:" first line.
     echo "previous failure detail" > "$CARTOG_LOG_DIR/last-error"
 
     local output
@@ -427,6 +430,7 @@ test_last_error_surfaces_next_session() {
 
     assert_contains "surfaces previous error" "previous failure detail" "$output"
     assert_contains "shows error header" "Previous cartog background task failed" "$output"
+    assert_not_contains "legacy file gets no project label" "(project:" "$output"
     if [ ! -f "$CARTOG_LOG_DIR/last-error" ]; then
         echo "  PASS: last-error file cleared after surfacing"
         PASS=$((PASS + 1))
@@ -466,6 +470,47 @@ MOCK
     local last_error
     last_error=$(cat "$CARTOG_LOG_DIR/last-error" 2>/dev/null || echo "")
     assert_contains "last-error references session log" "session.log" "$last_error"
+    teardown
+}
+
+test_last_error_names_its_project_in_another_session() {
+    echo "TEST: last-error written in one project names that project when surfaced in another"
+    setup
+    cat > "$TEST_DIR/bin/cartog" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "cartog 0.14.1"; exit 0; fi
+echo "$@" >> "$CARTOG_TEST_LOG"
+if [ "$1" = "rag" ] && [ "$2" = "index" ]; then exit 1; fi
+exit 0
+MOCK
+    chmod +x "$TEST_DIR/bin/cartog"
+    run_ensure_indexed > /dev/null
+    wait_for_rag_index
+
+    # Next session runs in another project with a healthy binary.
+    create_mock_cartog "0.14.1"
+    mkdir -p "$TEST_DIR/other"
+    : > "$TEST_DIR/other/.cartog.toml"
+    local output
+    output=$(run_ensure_indexed "$TEST_DIR/other")
+    wait_for_rag_index
+
+    assert_contains "banner names the failing project" \
+        "Previous cartog background task failed (project: $TEST_DIR/workdir):" "$output"
+    assert_contains "banner keeps the failure detail" "pipeline exit 1" "$output"
+    assert_eq "raw project line not echoed" "0" \
+        "$(printf '%s\n' "$output" | grep -c '^project: ' || true)"
+    teardown
+}
+
+test_background_rag_index_gets_progress_heartbeat() {
+    echo "TEST: background rag index runs with CARTOG_PROGRESS=1 (heartbeat in session log)"
+    setup
+    create_mock_cartog "0.14.1"
+    (unset CARTOG_PROGRESS; run_ensure_indexed) > /dev/null
+    wait_for_rag_index
+    assert_eq "rag index saw CARTOG_PROGRESS=1" "1" \
+        "$(cat "$TEST_DIR/rag-index-progress" 2>/dev/null || echo missing)"
     teardown
 }
 
@@ -636,6 +681,8 @@ test_missing_binary_forks_install_in_background() {
         echo "  FAIL: B1 (cartog index) did not run despite toml present"
         FAIL=$((FAIL + 1))
     fi
+    assert_eq "B1 index saw CARTOG_PROGRESS=1 (heartbeat in session log)" "1" \
+        "$(cat "$TEST_DIR/install-index-progress" 2>/dev/null || echo missing)"
     teardown
 }
 
@@ -1002,6 +1049,25 @@ test_apply_failure_message_survives_pipeline_failure() {
             echo "  FAIL: last-error was clobbered by the generic pipeline summary: $err"
             FAIL=$((FAIL + 1)) ;;
     esac
+    teardown
+}
+
+test_update_failure_banner_names_no_project() {
+    echo "TEST: a self-update failure is machine-wide, so its banner names no project"
+    setup
+    write_plugin_json "0.29.3"
+    create_mock_cartog "0.29.0" 0 "" 4 "0.29.3"
+    run_ensure_indexed > /dev/null
+    wait_for_rag_index
+
+    # Next session, binary now in sync.
+    create_mock_cartog "0.29.3"
+    local output
+    output=$(run_ensure_indexed)
+    wait_for_rag_index
+
+    assert_contains "banner keeps the update detail" "failed checksum verification" "$output"
+    assert_not_contains "banner names no project" "(project:" "$output"
     teardown
 }
 
@@ -1558,6 +1624,20 @@ MOCK
     teardown
 }
 
+test_toml_above_a_git_dir_without_head_indexes() {
+    echo "TEST: .cartog.toml above a HEAD-less .git dir grants the gate (a stray .git is not a root)"
+    setup
+    create_mock_cartog "0.14.1"
+    local child="$TEST_DIR/workdir/child"
+    mkdir -p "$child/.git/hooks"
+
+    local output
+    output=$(run_ensure_indexed "$child")
+    wait_for_rag_index
+    assert_contains "walks past the HEAD-less .git to the toml" "cartog index ready" "$output"
+    teardown
+}
+
 test_no_toml_but_existing_db_indexes() {
     echo "TEST: no .cartog.toml but existing .cartog/db.sqlite -> indexes (db-exists branch)"
     setup
@@ -1979,6 +2059,8 @@ MOCK
     fi
     assert_file_exists "foreground failure recorded in last-error" \
         "$CARTOG_LOG_DIR/last-error"
+    assert_eq "last-error line 1 names the project" "project: $TEST_DIR/workdir" \
+        "$(head -n 1 "$CARTOG_LOG_DIR/last-error" 2>/dev/null || true)"
     teardown
 }
 
@@ -2090,6 +2172,10 @@ test_last_error_surfaces_next_session
 echo ""
 test_background_failure_writes_last_error
 echo ""
+test_last_error_names_its_project_in_another_session
+echo ""
+test_background_rag_index_gets_progress_heartbeat
+echo ""
 test_background_rag_index
 echo ""
 test_lock_prevents_concurrent_background_pipeline
@@ -2127,6 +2213,8 @@ echo ""
 test_apply_pending_skipped_when_binary_lacks_flag
 echo ""
 test_apply_failure_message_survives_pipeline_failure
+echo ""
+test_update_failure_banner_names_no_project
 echo ""
 test_apply_checksum_failure_gets_actionable_message
 echo ""
@@ -2177,6 +2265,8 @@ echo ""
 test_no_toml_auto_init_env_proceeds_with_index
 echo ""
 test_toml_present_indexes_normally
+echo ""
+test_toml_above_a_git_dir_without_head_indexes
 echo ""
 test_no_toml_but_existing_db_indexes
 echo ""

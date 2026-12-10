@@ -13,6 +13,8 @@ cartog resolves the database path using the following priority (highest wins):
 | 3 | Auto git-root detection | `<root>/.cartog/db.sqlite` (legacy `<root>/.cartog.db` still read if only it exists) |
 | 4 | Current directory fallback | `.cartog/db.sqlite` in cwd |
 
+Git-root detection (also the stop point of the `.cartog.toml` lookup) stops at the nearest folder holding a `.git` file (worktrees, submodules) or a `.git` directory with a `HEAD` file. A `.git` directory without `HEAD`, such as a hooks-only leftover, is not a repository root: an index previously created at such a folder is no longer picked up from its subfolders.
+
 > **Migrating from `.cartog.db`**, older versions of cartog stored the database
 > as `.cartog.db` at the project root. New installs default to
 > `.cartog/db.sqlite`. Existing legacy files keep working (a one-shot warning
@@ -527,6 +529,6 @@ Runtime overrides (per-machine / per-invocation), in addition to `.cartog.toml`:
 | `CARTOG_UPDATE_CHECK` | unset | Force an update check regardless of cadence. |
 | `CARTOG_GITHUB_API_URL` | GitHub releases API | Override the GitHub API endpoint used for update checks. Useful in air-gapped environments or integration tests. |
 | `CARTOG_PLUGIN_JSON` | unset | Explicit path to the plugin manifest file, used by the MCP server to discover a deferred-update pin. Falls back to `<CLAUDE_PLUGIN_ROOT>/.claude-plugin/plugin.json`, where `CLAUDE_PLUGIN_ROOT` is forwarded to the server process via `plugin.json`'s `mcpServers.cartog.env`. |
-| `CARTOG_PROGRESS` | unset | Set to any value to force the progress spinner on non-TTY output (e.g. CI). Normally auto-gates to TTY only. |
-| `CARTOG_LOG_DIR` | `~/.cache/cartog` | Directory for the `last-update` breadcrumb written after a self-update. Respects `$XDG_CACHE_HOME` when set. |
+| `CARTOG_PROGRESS` | unset | Non-interactive runs (scripts, CI, captured output) are silent by default. Set to any value (e.g. `1`) for a plain line on each phase change and every 5 s while a phase runs, with the current counters (a phase shorter than the 200 ms poll can go unprinted), on stderr. Applies to `cartog index`, `rag setup` and `rag index`. A TTY always gets the animated spinner. The Claude Code plugin's SessionStart hook sets it on every `index` and `rag index` it runs:<br>• foreground `index`: heartbeat on the hook's stderr<br>• background `index` (first install) and `rag index`: heartbeat in `session.log` (see `CARTOG_LOG_DIR`) |
+| `CARTOG_LOG_DIR` | `~/.cache/cartog` | Directory for the `last-update` breadcrumb written after a self-update, and for the plugin hook's `session.log` and `last-error` files. Respects `$XDG_CACHE_HOME` when set. |
 | `CARTOG_LSP_READY_TIMEOUT_SECS` | `20` | Seconds to wait for an LSP server to finish loading its project model before the first definition request. |

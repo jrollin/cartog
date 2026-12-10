@@ -29,6 +29,10 @@ Files whose language cartog doesn't support are reported, not silently dropped: 
 
 On a TTY a spinner shows the live phase with a climbing counter (`parsing M/N files`, `storing M/N files`, `resolving M/N edges with LSP`). Press **Ctrl-C** to cancel: indexing stops at the next file/edge-window boundary (including mid-LSP, the slowest phase), the whole pass rolls back so the index is left unchanged, and cartog prints `Indexing cancelled; the index was left unchanged.` Because the pass is one transaction, a re-run redoes it from scratch (it does not resume mid-pass). One caveat: a Ctrl-C while a language server is still starting up is only noticed once startup finishes (up to `CARTOG_LSP_READY_TIMEOUT_SECS`, default 20s).
 
+Off a TTY (scripts, CI, captured output) `cartog index` prints no progress by default; set `CARTOG_PROGRESS=1` for a plain line on each phase change and every 5 s while a phase runs, with the current counters (a phase shorter than the 200 ms poll can go unprinted). See [config.md](config.md#environment-variables).
+
+`cartog index` does not embed. On a repo that has embeddings, it drops the embedding of every symbol whose body changed, so those symbols have no vector until the next `cartog rag index` or a `cartog serve --watch` / `cartog watch` embed pass. After editing code, `cartog rag index` alone brings both the graph and the embeddings up to date: it runs the same incremental graph refresh first (heuristic edge resolution, no LSP pass), then embeds. See `cartog rag index` in [usage.md](../usage.md).
+
 **Consent gate.** On a project with no `.cartog.toml` and no existing index, `cartog index` (and `cartog rag index`, `cartog watch`) refuse rather than create a `.cartog/` for a project you haven't opted into. Run `cartog init` first (then index), or set `CARTOG_AUTO_INIT=1` to index with defaults without writing a config file. An existing index, or any present `.cartog.toml`, also grants consent. See [config.md § Index-creation consent gate](config.md#index-creation-consent-gate).
 
 ### `cartog search <query> [--kind <kind>] [--file <path>] [--limit N] [--all]`

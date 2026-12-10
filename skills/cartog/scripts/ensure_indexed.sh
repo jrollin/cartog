@@ -21,8 +21,9 @@ set -euo pipefail
 #   B2. cartog rag index . — embed symbols for vector search.
 #
 # Failures during the background pipeline (or, separately, the foreground
-# index) are written to ~/.cache/cartog/last-error and surfaced on the next
-# SessionStart.
+# index) are written to ~/.cache/cartog/last-error, tagged with the project
+# root (self-update failures are machine-wide, so untagged), and surfaced on
+# the next SessionStart (in whichever project it runs).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || SCRIPT_DIR="."
 LOCK_DIR="${CARTOG_LOCK_DIR:-/tmp/cartog-rag-index.lock}"
@@ -33,6 +34,8 @@ LOCK_DIR="${CARTOG_LOCK_DIR:-/tmp/cartog-rag-index.lock}"
 # leave GIT_ROOT unset, causing the gate to miss a git-root .cartog.toml
 # when run from a subdirectory.)
 GIT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || true
+# Names the project in last-error, which lives in a cache dir shared by all projects.
+PROJECT_ROOT="${GIT_ROOT:-$PWD}"
 
 # Resolve the database path using the same priority as the Rust binary:
 #   1. CARTOG_DB env var (explicit override)
@@ -76,6 +79,16 @@ if ! mkdir -p "$SESSION_LOG_DIR" 2>/dev/null; then
 fi
 SESSION_LOG="$SESSION_LOG_DIR/session.log"
 LAST_ERROR_FILE="$SESSION_LOG_DIR/last-error"
+# printf-style; prefixes the project line the F1 banner reads back.
+write_last_error() {
+    # shellcheck disable=SC2059
+    { printf 'project: %s\n' "$PROJECT_ROOT"; printf "$@"; } > "$LAST_ERROR_FILE"
+}
+# printf-style, no project line: a self-update failure is machine-wide.
+write_machine_error() {
+    # shellcheck disable=SC2059
+    printf "$@" > "$LAST_ERROR_FILE"
+}
 # Breadcrumb written by `cartog self update --apply-pending` on a successful
 # boundary swap; surfaced once here to confirm the deferred update landed.
 LAST_UPDATE_FILE="$SESSION_LOG_DIR/last-update"
@@ -86,10 +99,21 @@ APPLY_MARKER_FILE="$SESSION_LOG_DIR/apply-in-progress"
 # F1: surface any error from the previous session's background pipeline.
 # stdout (not stderr): SessionStart stdout reaches the user via the model's
 # context; stderr is discarded when the hook exits 0.
+# Line 1 "project: <root>" names the failing project (the banner may show in
+# another one); a self-update failure or a file from an older plugin has none.
 if [ -f "$LAST_ERROR_FILE" ]; then
-    echo "Previous cartog background task failed:"
-    cat "$LAST_ERROR_FILE" 2>/dev/null || true
+    # One read: another session may rewrite the file between two.
+    _err_record="$(cat "$LAST_ERROR_FILE" 2>/dev/null)" || _err_record=""
     rm -f "$LAST_ERROR_FILE" || true
+    _err_first="${_err_record%%$'\n'*}"
+    _err_project="${_err_first#project: }"
+    if [ "$_err_first" != "$_err_project" ] && [ -n "$_err_project" ]; then
+        echo "Previous cartog background task failed (project: $_err_project):"
+        case "$_err_record" in *$'\n'*) printf '%s\n' "${_err_record#*$'\n'}" ;; esac
+    else
+        echo "Previous cartog background task failed:"
+        [ -z "$_err_record" ] || printf '%s\n' "$_err_record"
+    fi
 fi
 
 # F1b: surface (and clear) a completed deferred update from the last session.
@@ -158,9 +182,9 @@ apply_pending_update_bg() {
             # The foreground line and drift_notice.sh both promised the update
             # would apply at the next boundary. If arming failed there is no
             # intent to apply, so say so rather than let the user wait forever.
-            printf 'cartog could not arm the update to %s (exit %d); it will NOT apply on its own. Run /cartog-install, or `cartog self update --defer --to %s` in a terminal. See %s.\n' \
+            write_machine_error 'cartog could not arm the update to %s (exit %d); it will NOT apply on its own. Run /cartog-install, or `cartog self update --defer --to %s` in a terminal. See %s.\n' \
                 "$PLUGIN_VERSION" "$arm_rc" "$PLUGIN_VERSION" "$SESSION_LOG" \
-                > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1
+                2>/dev/null && APPLY_ERROR_WRITTEN=1
         fi
         return 0
     fi
@@ -174,13 +198,13 @@ apply_pending_update_bg() {
     # (APPLY_ERROR_WRITTEN guards the pipeline-tail write).
     case "$rc" in
         0|6) ;; # applied/no-op, or peer still up (kept, retries) — not an error
-        2|5) printf 'cartog deferred update failed (exit %d, transient); will retry. See %s.\n' "$rc" "$SESSION_LOG" > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
+        2|5) write_machine_error 'cartog deferred update failed (exit %d, transient); will retry. See %s.\n' "$rc" "$SESSION_LOG" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
         # 4 = checksum mismatch (fails before any swap — nothing installed);
         # 7 = smoke failure (swapped then rolled back). Distinct, both terminal.
-        4) printf 'cartog update failed checksum verification (exit 4); the tarball was rejected and nothing was installed. Will not retry. Run `cartog self update` in a terminal or /cartog-install. See %s.\n' "$SESSION_LOG" > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
-        7) printf 'cartog update failed its smoke test (exit 7) and was rolled back to the previous binary. Will not retry. Run `cartog self update` in a terminal or /cartog-install. See %s.\n' "$SESSION_LOG" > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
-        3) printf 'cartog was installed via cargo and cannot be auto-updated; run `cargo install cartog --force`. See %s.\n' "$SESSION_LOG" > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
-        *) printf 'cartog deferred update failed (exit %d). See %s.\n' "$rc" "$SESSION_LOG" > "$LAST_ERROR_FILE" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
+        4) write_machine_error 'cartog update failed checksum verification (exit 4); the tarball was rejected and nothing was installed. Will not retry. Run `cartog self update` in a terminal or /cartog-install. See %s.\n' "$SESSION_LOG" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
+        7) write_machine_error 'cartog update failed its smoke test (exit 7) and was rolled back to the previous binary. Will not retry. Run `cartog self update` in a terminal or /cartog-install. See %s.\n' "$SESSION_LOG" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
+        3) write_machine_error 'cartog was installed via cargo and cannot be auto-updated; run `cargo install cartog --force`. See %s.\n' "$SESSION_LOG" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
+        *) write_machine_error 'cartog deferred update failed (exit %d). See %s.\n' "$rc" "$SESSION_LOG" 2>/dev/null && APPLY_ERROR_WRITTEN=1 ;;
     esac
     return 0
 }
@@ -265,7 +289,8 @@ run_background_pipeline() {
             echo "B1 failed; semantic search will use FTS5 only (no reranker)." >&2
         fi
         echo "--- B2: rag index (vector embedding) ---"
-        if ! cartog rag index .; then
+        # Heartbeat into the session log, else a multi-minute embed looks hung.
+        if ! CARTOG_PROGRESS=1 cartog rag index .; then
             pipeline_rc=1
             echo "B2 failed; vector search unavailable." >&2
         fi
@@ -275,7 +300,7 @@ run_background_pipeline() {
     # Don't clobber B0's specific, actionable update-failure message with the
     # generic pipeline summary.
     if [ "$pipeline_rc" -ne 0 ] && [ "${APPLY_ERROR_WRITTEN:-0}" -eq 0 ]; then
-        printf 'See %s for details (pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc" > "$LAST_ERROR_FILE"
+        write_last_error 'See %s for details (pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
     fi
     return "$pipeline_rc"
 }
@@ -322,7 +347,7 @@ run_install_pipeline() {
         fi
         if [ "$pipeline_rc" -eq 0 ] && [ "$do_index" = "1" ]; then
             echo "--- B1: cartog index ---"
-            if ! cartog index .; then
+            if ! CARTOG_PROGRESS=1 cartog index .; then
                 pipeline_rc=1
                 echo "B1: index failed; skipping RAG steps (they depend on a valid index)." >&2
             else
@@ -332,7 +357,7 @@ run_install_pipeline() {
                     echo "B2: rag setup failed; semantic search will use FTS5 only." >&2
                 fi
                 echo "--- B3: rag index (vector embedding) ---"
-                if ! cartog rag index .; then
+                if ! CARTOG_PROGRESS=1 cartog rag index .; then
                     pipeline_rc=1
                     echo "B3: rag index failed; vector search unavailable." >&2
                 fi
@@ -344,7 +369,7 @@ run_install_pipeline() {
     } >> "$SESSION_LOG" 2>&1
 
     if [ "$pipeline_rc" -ne 0 ]; then
-        printf 'See %s for details (install pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc" > "$LAST_ERROR_FILE"
+        write_last_error 'See %s for details (install pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
     fi
     return "$pipeline_rc"
 }
@@ -360,8 +385,8 @@ fork_background() {
     # and no last-error to surface next session.
     if ! declare -F "$pipeline_fn" >/dev/null; then
         echo "Internal error: pipeline function '$pipeline_fn' is not defined." >&2
-        printf 'Internal error: pipeline function %s is not defined (see hook script).\n' \
-            "$pipeline_fn" > "$LAST_ERROR_FILE"
+        write_last_error 'Internal error: pipeline function %s is not defined (see hook script).\n' \
+            "$pipeline_fn"
         return 2
     fi
     # Stale lock (>1h) is removed automatically — handles crashed processes.
@@ -401,10 +426,10 @@ _find_cartog_toml() {
     local dir; dir="$(pwd)"
     while :; do
         [ -f "$dir/.cartog.toml" ] && return 0
-        # Stop at the git root. `.git` is a directory in a normal repo but a
-        # FILE in a worktree or submodule, so test existence, not -d (matches
-        # the binary's local_config_path, which uses .git/exists()).
-        [ -e "$dir/.git" ] && return 1
+        # Stop at the git root, as the binary's `is_git_root` decides it: a `.git`
+        # FILE (worktree, submodule), or a `.git` dir holding HEAD (a hooks-only
+        # leftover is not a repo).
+        if [ -f "$dir/.git" ] || [ -f "$dir/.git/HEAD" ]; then return 1; fi
         local parent; parent="$(dirname "$dir")"
         [ "$parent" = "$dir" ] && return 1   # filesystem root
         dir="$parent"
@@ -440,8 +465,8 @@ if ! command -v cartog >/dev/null 2>&1; then
         # "MCP tools available next session" promise won't hold. Surface
         # this (stdout → model context → user) so they don't wait forever.
         echo "Another cartog session is already installing or indexing. If this persists, remove $LOCK_DIR and run /cartog-install."
-        printf 'SessionStart could not start install: lock %s held by another process. If stale, remove it and run /cartog-install.\n' \
-            "$LOCK_DIR" > "$LAST_ERROR_FILE"
+        write_last_error 'SessionStart could not start install: lock %s held by another process. If stale, remove it and run /cartog-install.\n' \
+            "$LOCK_DIR"
     fi
     exit 0
 fi
@@ -474,7 +499,7 @@ index_rc=0
 CARTOG_PROGRESS=1 cartog index . || index_rc=$?
 if [ "$index_rc" -ne 0 ]; then
     echo "cartog index failed (exit $index_rc) — continuing to background pipeline." >&2
-    printf 'cartog index . failed (exit %d). See terminal output above.\n' "$index_rc" > "$LAST_ERROR_FILE"
+    write_last_error 'cartog index . failed (exit %d). See terminal output above.\n' "$index_rc"
 fi
 
 # F3: drift warning (arm/apply run in the background pipeline below + at SessionEnd).

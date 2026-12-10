@@ -100,7 +100,8 @@ impl Database {
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-65536;
              PRAGMA temp_store=MEMORY;
-             PRAGMA mmap_size=268435456;"
+             PRAGMA mmap_size=268435456;
+             PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};"
         ))
         .map_err(DbError::Pragma)?;
         conn.execute_batch(SCHEMA).map_err(DbError::Schema)?;
@@ -145,7 +146,8 @@ impl Database {
              PRAGMA synchronous=NORMAL;
              PRAGMA cache_size=-65536;
              PRAGMA temp_store=MEMORY;
-             PRAGMA mmap_size=268435456;"
+             PRAGMA mmap_size=268435456;
+             PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES};"
         ))
         .map_err(DbError::Pragma)?;
 
