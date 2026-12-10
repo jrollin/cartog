@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.37.0] - 2026-12-10
+
+### Bug Fixes
+
+- **deps**: Clear serde_json, dompurify and glob advisories ([`0a87035`](https://github.com/jrollin/cartog/commit/0a87035ccf3641ac8458fba841c8abf55b93dbc0))
+- Harden multi-repo workspaces against stray .git, wal growth and stuck exit ([`32be030`](https://github.com/jrollin/cartog/commit/32be0303ae1de029a2926a358e52ffbd0773f109))
+- Address review comments on shutdown test, error banner and docs ([`85c1a71`](https://github.com/jrollin/cartog/commit/85c1a712c4b0c00174054a8e933cba943254ac7b))
+
 ## [0.36.2] - 2026-12-02
 
 ### Bug Fixes
