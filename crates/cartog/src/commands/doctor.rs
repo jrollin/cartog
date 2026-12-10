@@ -74,7 +74,7 @@ struct DoctorSummary {
 fn check_git_repo() -> CheckResult {
     let mut dir = std::env::current_dir().unwrap_or_default();
     loop {
-        if dir.join(".git").exists() {
+        if cartog_core::is_git_root(&dir) {
             return CheckResult {
                 name: "git".into(),
                 status: CheckStatus::Ok,
@@ -1088,6 +1088,7 @@ mod tests {
     fn test_check_git_repo_inside_git() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let subdir = dir.path().join("sub");
         std::fs::create_dir(&subdir).unwrap();
 

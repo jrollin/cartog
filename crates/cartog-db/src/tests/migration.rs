@@ -1004,6 +1004,28 @@ fn test_busy_timeout_pragma_is_set() {
     assert_eq!(timeout, BUSY_TIMEOUT_MS as i64);
 }
 
+fn journal_size_limit(db: &Database) -> i64 {
+    db.conn
+        .query_row("PRAGMA journal_size_limit;", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn test_journal_size_limit_is_capped_on_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(tmp.path().join("wal.db"), DEFAULT_EMBEDDING_DIM).unwrap();
+    assert_eq!(journal_size_limit(&db), JOURNAL_SIZE_LIMIT_BYTES);
+}
+
+#[test]
+fn test_journal_size_limit_is_capped_on_promotion_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("wal.db");
+    drop(Database::open(&db_path, DEFAULT_EMBEDDING_DIM).unwrap());
+    let promoted = Database::open_existing_rw(&db_path).unwrap();
+    assert_eq!(journal_size_limit(&promoted), JOURNAL_SIZE_LIMIT_BYTES);
+}
+
 #[test]
 fn test_busy_timeout_makes_second_writer_retry_instead_of_aborting() {
     // Regression for #42. A second writer blocked by a held write lock

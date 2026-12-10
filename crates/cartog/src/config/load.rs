@@ -218,7 +218,7 @@ fn local_config_path() -> Option<PathBuf> {
             return Some(candidate);
         }
         // Stop searching once we reach the git root without finding a config.
-        if dir.join(".git").exists() {
+        if cartog_core::is_git_root(&dir) {
             return None;
         }
         if !dir.pop() {
@@ -604,7 +604,7 @@ pub fn resolve_db_path(explicit: Option<PathBuf>, config: &CartogConfig) -> Path
     // 3. Walk up to git root
     if let Ok(mut dir) = std::env::current_dir() {
         loop {
-            if dir.join(".git").exists() {
+            if cartog_core::is_git_root(&dir) {
                 return resolve_root_db_path(&dir);
             }
             if !dir.pop() {

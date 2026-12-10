@@ -346,6 +346,34 @@ background update check, `doctor`'s version row, and the MCP server's drift
 sentence and `cartog_stats` pin fields. Asking for an update explicitly still
 works.
 
+### "Previous cartog background task failed"
+
+This line comes from the Claude Code plugin's SessionStart hook. It reports a
+failure from an earlier session, not the current one: the background run (model
+download, `cartog rag index`, a deferred update) or the foreground `cartog index`.
+The failure is recorded in `~/.cache/cartog/last-error` (under `CARTOG_LOG_DIR`
+when set), one file shared by every project, so it shows in the next session to
+start, whichever project that is. It is shown once, then the file is deleted.
+
+The header names the project of the session that failed, for example
+`Previous cartog background task failed (project: /home/me/api):`. Two cases
+have no `(project: …)`:
+
+- a deferred self-update failure, which concerns the cartog binary on this
+  machine, not a project
+- a file written by an older plugin version, which did not record the project
+
+The detail line says where to look:
+
+- background run: `~/.cache/cartog/session.log`, its full output, with a
+  progress line on each phase change and every 5 s during `index` and
+  `rag index`
+- foreground `cartog index`: "See terminal output above."
+- install blocked by another session: the lock directory to remove if stale
+
+To retry, run the failed command (usually `cartog rag index .`) in the named
+project.
+
 ### `cartog self update` refuses: "N cartog processes are running"
 
 Every running `cartog serve`/`watch` blocks an in-place update (exit `6`). The message lists each one by PID and project. Each open Claude Code session, editor with cartog configured, or terminal `cartog watch` is one of them.
@@ -430,7 +458,10 @@ no longer surface as `[ERROR]` in the parent's debug log. Set
 
 Cartog walks up from the current directory looking for `.cartog.toml`,
 stopping at the git root. If your tree has no `.git`, put the config in the
-cwd or pass `--db` explicitly. Run `cartog config` to see the resolved
+cwd or pass `--db` explicitly. A `.git` directory without a `HEAD` file is not
+a git root (a `.git` file, as in worktrees and submodules, is), so the walk
+continues past it. An index previously created at such a folder is no longer
+picked up from its subfolders. Run `cartog config` to see the resolved
 config path and database path, or
 `RUST_LOG=info cartog <cmd>` for a log line on every invocation.
 

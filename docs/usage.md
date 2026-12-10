@@ -80,7 +80,9 @@ Note: `rag setup` downloads models for the **local** provider only. When using O
 
 ### `cartog rag index [path] [--force]`
 
-Build the embedding index for semantic search. Requires `cartog index` and `cartog rag setup` first. Indexes both code symbols and Markdown documents (`.md` files).
+Build the embedding index for semantic search. Indexes both code symbols and Markdown documents (`.md` files). With the local provider, a missing embedding model is downloaded on the first run; `cartog rag setup` fetches it, and the search re-ranker, ahead of time.
+
+It refreshes the code graph before embedding (the same incremental pass as `cartog index`, with heuristic edge resolution and no LSP pass), so after editing code `cartog rag index` alone brings both the graph and the embeddings up to date; there is no need to run `cartog index` first. Edges in changed files stay heuristic-only until a later `cartog index` that has changes to process, `cartog index --force`, or the MCP `cartog_index` tool. Off a TTY it prints no progress unless `CARTOG_PROGRESS=1` is set (see [reference/config.md](reference/config.md#environment-variables)).
 
 ```bash
 cartog rag index              # embed all symbols + documents in CWD

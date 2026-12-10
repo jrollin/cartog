@@ -17,7 +17,7 @@ use notify_debouncer_mini::{new_debouncer, DebouncedEventKind};
 use serde::Serialize;
 use tracing::{debug, info, warn};
 
-use cartog_core::detect_language;
+use cartog_core::{detect_language, is_git_root};
 use cartog_db::Database;
 use cartog_indexer as indexer;
 use cartog_indexer::is_ignored_dirname;
@@ -862,7 +862,7 @@ fn cartog_toml_path_at_or_above(root: &Path) -> Option<PathBuf> {
             return Some(candidate);
         }
         // Stop at the git root: don't escape the project into ancestors / $HOME.
-        if dir.join(".git").exists() {
+        if is_git_root(dir) {
             return None;
         }
         dir = dir.parent()?;
@@ -1874,6 +1874,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let git_root = tmp.path();
         std::fs::create_dir(git_root.join(".git")).unwrap();
+        std::fs::write(git_root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let subdir = git_root.join("crates").join("inner");
         std::fs::create_dir_all(&subdir).unwrap();
         let db = git_root.join(".cartog").join("db.sqlite");
@@ -1901,6 +1902,7 @@ mod tests {
         std::fs::write(outer.join(".cartog.toml"), b"[database]\n").unwrap();
         let git_root = outer.join("project");
         std::fs::create_dir_all(git_root.join(".git")).unwrap();
+        std::fs::write(git_root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let subdir = git_root.join("src");
         std::fs::create_dir_all(&subdir).unwrap();
         assert!(

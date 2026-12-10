@@ -93,8 +93,8 @@ impl Spinner {
         })
     }
 
-    /// Update the displayed phase. On a non-TTY this prints a new line
-    /// immediately so each phase boundary is visible in the hook log.
+    /// Update the displayed phase. On a non-TTY a new phase (counters aside)
+    /// prints a line on the next tick so each boundary is visible in the hook log.
     pub(crate) fn set_phase(&self, phase: impl Into<String>) {
         if let Ok(mut p) = self.phase.lock() {
             *p = phase.into();
@@ -125,17 +125,19 @@ impl Spinner {
     /// Non-TTY heartbeat: emit a line whenever the phase changes, plus one
     /// every 5s while a phase is still running, so the hook output is never
     /// silent for minutes. No carriage returns or escape codes — plain log.
+    /// A counter tick alone is not a change, or a log would get 5 lines a second.
     fn run_plain(stop: &AtomicBool, phase: &Mutex<String>) {
         let start = std::time::Instant::now();
-        let mut last_label = String::new();
+        let mut last_key = None;
         let mut last_emit = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let label = phase.lock().map(|p| p.clone()).unwrap_or_default();
-            let changed = label != last_label;
+            let key = phase_key(&label);
+            let changed = last_key.as_ref() != Some(&key);
             if changed || last_emit.elapsed() >= Duration::from_secs(5) {
                 let elapsed = start.elapsed().as_secs();
                 eprintln!("  {label}… ({elapsed}s)");
-                last_label = label;
+                last_key = Some(key);
                 last_emit = std::time::Instant::now();
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -210,6 +212,15 @@ pub(crate) fn stop_spinner(spinner: Option<Arc<Spinner>>) {
     }
 }
 
+/// The phase a label names, ignoring its counters. Counters are the only
+/// digits and `/` in a label (`Parsing 4/12 files`), so dropping them is enough.
+fn phase_key(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && *c != '/')
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +262,20 @@ mod tests {
             "Embedding 64/256"
         );
         assert_eq!(cap(&U::Storing), "Storing embeddings");
+    }
+
+    #[test]
+    fn a_counter_tick_is_the_same_phase() {
+        assert_eq!(phase_key("Embedding 1/10"), phase_key("Embedding 2/10"));
+        assert_eq!(
+            phase_key("Parsing 12 files"),
+            phase_key("Parsing 4/12 files")
+        );
+    }
+
+    #[test]
+    fn a_new_phase_name_is_a_different_phase() {
+        assert_ne!(phase_key("Parsing 1/10 files"), phase_key("Embedding 1/10"));
     }
 
     #[test]

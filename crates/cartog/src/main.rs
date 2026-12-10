@@ -14,6 +14,11 @@ use std::time::SystemTime;
 
 use cli::{Cli, Command, ProjectsCommand, RagCommand, SelfCommand};
 
+/// How long `serve` waits for in-flight blocking tasks after `run_server` returns.
+/// Dropping a runtime waits on them unboundedly, so a wedged index pass would block exit.
+/// Accepted trade-off: a task abandoned after the grace skips its destructors, so a wedged LSP child may outlive `serve`.
+const SERVE_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Public-default GitHub latest-release endpoint for the daily background
 /// check. Override via `CARTOG_GITHUB_API_URL` (used by integration tests).
 const DEFAULT_GITHUB_LATEST_URL: &str =
@@ -64,14 +69,13 @@ fn classify_command(cmd: &Command) -> CommandKind {
     }
 }
 
-/// Walk up from cwd to a `.git` directory; fall back to cwd. Used by
-/// `migrate-db` when the resolved DB path is outside the project.
+/// Walk up from cwd to the git root (`cartog_core::is_git_root`); fall back to cwd. Used by `doctor` and `self migrate-db`.
 fn project_root_from_cwd() -> std::path::PathBuf {
     use std::path::PathBuf;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
     loop {
-        if dir.join(".git").exists() {
+        if cartog_core::is_git_root(&dir) {
             return dir;
         }
         if !dir.pop() {
@@ -523,7 +527,7 @@ fn main() -> Result<()> {
                 federated: config::resolve_federated(federated, &cartog_config),
                 plugin_pin: commands::plugin_pin_for_serve(),
             };
-            runtime.block_on(mcp::run_server(
+            let result = runtime.block_on(mcp::run_server(
                 &db_path,
                 watch,
                 rag_override,
@@ -533,7 +537,9 @@ fn main() -> Result<()> {
                 walk_filter,
                 allow_create,
                 opts,
-            ))
+            ));
+            runtime.shutdown_timeout(SERVE_SHUTDOWN_GRACE);
+            result
         }
         Command::Rag(rag_cmd) => match rag_cmd {
             RagCommand::Setup => commands::cmd_rag_setup(cli.json, &provider_config),

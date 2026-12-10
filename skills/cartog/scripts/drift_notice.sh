@@ -95,7 +95,7 @@ find_cartog_toml() {
     local dir; dir="$(pwd)"
     while :; do
         [ -f "$dir/.cartog.toml" ] && return 0
-        [ -e "$dir/.git" ] && return 1
+        if [ -f "$dir/.git" ] || [ -f "$dir/.git/HEAD" ]; then return 1; fi
         local parent; parent="$(dirname "$dir")"
         [ "$parent" = "$dir" ] && return 1
         dir="$parent"

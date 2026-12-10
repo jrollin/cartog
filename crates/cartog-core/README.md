@@ -46,6 +46,7 @@ This ID is **invariant to line movements** within a file, renaming or moving lin
 | `ChangesResult` | Result of a git-changes query |
 | `symbol_id()` | Build a stable symbol ID from components |
 | `detect_language()` | Map file extension to language name (`None` for unrecognized extensions) |
+| `is_git_root()` | Whether a directory is a git repository root (`.git` file, or `.git` directory holding `HEAD`) |
 
 ## Crate dependencies
 
