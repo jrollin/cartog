@@ -348,31 +348,34 @@ works.
 
 ### "Previous cartog background task failed"
 
-This line comes from the Claude Code plugin's SessionStart hook. It reports a
-failure from an earlier session, not the current one: the background run (model
-download, `cartog rag index`, a deferred update) or the foreground `cartog index`.
-The failure is recorded in `~/.cache/cartog/last-error` (under `CARTOG_LOG_DIR`
-when set), one file shared by every project, so it shows in the next session to
-start, whichever project that is. It is shown once, then the file is deleted.
+This line comes from the Claude Code plugin's SessionStart hook. It reports,
+once, a failure from an earlier session: the background run (model download,
+`cartog rag index`, a deferred update) or the foreground `cartog index`.
 
-The header names the project of the session that failed, for example
-`Previous cartog background task failed (project: /home/me/api):`. Two cases
-have no `(project: …)`:
+Each project has its own record, under `~/.cache/cartog/` (or `CARTOG_LOG_DIR`):
 
-- a deferred self-update failure, which concerns the cartog binary on this
-  machine, not a project
-- a file written by an older plugin version, which did not record the project
+- `last-error-<project>-<hash>`: shown in the next session of that project only,
+  then deleted
+- `session-<project>-<hash>.log`: that project's background output, with a
+  progress line on each phase change and every 5 s during `index` and
+  `rag index`
+
+A later successful background run in the project deletes an older error, so a
+fixed failure is not reported.
+
+A deferred self-update failure concerns the cartog binary, not a project. It is
+kept in `~/.cache/cartog/last-error` and shows in the next session of any
+project, with no `(project: …)` in the header. The SessionEnd update hook logs
+to the shared `~/.cache/cartog/session.log`. A `last-error` file left by an
+older plugin version is shown the same way.
 
 The detail line says where to look:
 
-- background run: `~/.cache/cartog/session.log`, its full output, with a
-  progress line on each phase change and every 5 s during `index` and
-  `rag index`
+- background run: the project's session log
 - foreground `cartog index`: "See terminal output above."
 - install blocked by another session: the lock directory to remove if stale
 
-To retry, run the failed command (usually `cartog rag index .`) in the named
-project.
+To retry, run the failed command (usually `cartog rag index .`) in the project.
 
 ### `cartog self update` refuses: "N cartog processes are running"
 
@@ -518,6 +521,32 @@ rebuild from scratch.
 
 The DB file or its directory is read-only. Fix the filesystem permissions, or
 point `[database].path` (or `--db` / `CARTOG_DB`) at a writable location.
+
+### "could not start the index write on `<path>`: another process held the write lock"
+
+Another process was writing to the same index for more than 5 s. Only one
+process can write at a time. Writers are:
+
+- `cartog index`
+- `cartog rag index`
+- a `cartog serve --watch` re-index
+
+A writer waits up to 5 s for the lock, then stops with this message. A first
+`cartog index` runs LSP resolution and can hold the lock for minutes.
+
+`cartog rag index` waits longer:
+
+- up to 10 minutes in total across the run, then 5 s per lock
+- prints a note the first time it waits
+- Ctrl-C stops the wait
+
+Run the command again once the other writer has finished. Read-only commands
+and MCP queries are not affected.
+
+This message comes from the start of an index pass. A lock timeout on another
+write (the embedding pass, a schema upgrade when the index opens) still reads
+`Error code 5: database is locked`, after the same wait; the fix is the same.
+Up to 0.37.0, writers failed at once with that bare message, without waiting.
 
 ## RAG / embeddings
 

@@ -89,10 +89,12 @@ impl Database {
     /// already-opened connection. Shared by the create and non-creating open
     /// paths so the post-open setup can't drift between them.
     fn setup_opened_conn(
-        conn: Connection,
+        mut conn: Connection,
         db_path: &std::path::Path,
         embedding_dim: usize,
     ) -> DbResult<Self> {
+        // A DEFERRED tx that reads then writes gets SQLITE_BUSY at once, ignoring busy_timeout.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout={BUSY_TIMEOUT_MS};
@@ -135,10 +137,12 @@ impl Database {
     pub fn open_existing_rw(path: impl AsRef<std::path::Path>) -> DbResult<Self> {
         register_sqlite_vec();
         let db_path = path.as_ref();
-        let conn = Connection::open(db_path).map_err(|source| DbError::Open {
+        let mut conn = Connection::open(db_path).map_err(|source| DbError::Open {
             path: db_path.to_path_buf(),
             source,
         })?;
+        // Same reason as in `setup_opened_conn`.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL;
              PRAGMA busy_timeout={BUSY_TIMEOUT_MS};
@@ -328,12 +332,129 @@ impl Database {
     /// equivalent [`rusqlite::Transaction`] with the same `DropBehavior::Rollback`
     /// default — only borrow-check ergonomics differ.
     ///
+    /// # Locking
+    ///
+    /// The transaction starts as `BEGIN IMMEDIATE` (the connection default set
+    /// at open), so it takes the write lock up front and waits up to
+    /// [`BUSY_TIMEOUT_MS`] for another writer. A `DEFERRED` one would fail at
+    /// its first write, without waiting, because it reads first.
+    ///
     /// # Errors
     ///
-    /// Returns an error if SQLite cannot begin a transaction — typically
-    /// because another transaction is already active on this connection.
+    /// Returns an error if another process held the write lock for longer than
+    /// the busy timeout, or if a transaction is already active on this
+    /// connection.
     pub fn begin_indexing_tx(&self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
+        self.conn.unchecked_transaction().map_err(|e| {
+            let busy = matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            let db = match self.conn.path() {
+                Some(p) if !p.is_empty() => p,
+                _ => "<in-memory>",
+            };
+            let err = anyhow::Error::new(e);
+            if busy {
+                err.context(format!(
+                    "could not start the index write on {db}: another process held the write \
+                     lock for longer than this command waits (a `cartog index`, `rag index` or \
+                     `serve --watch` on the same index); retry once it finishes"
+                ))
+            } else {
+                err.context(format!("failed to begin the indexing transaction on {db}"))
+            }
+        })
+    }
+
+    /// Let this connection wait up to `budget` in total, across the rest of
+    /// its life, for another writer's lock, instead of [`BUSY_TIMEOUT_MS`] per
+    /// lock. For batch writers that would rather wait than fail.
+    ///
+    /// Once the budget is spent each lock gets the usual [`BUSY_TIMEOUT_MS`],
+    /// so retries on top (`retry_busy`) cannot multiply it. A wait gives up as
+    /// soon as `should_stop` returns true (Ctrl-C). `on_wait` runs once, the
+    /// first time the connection waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if SQLite refuses to install the busy handler.
+    pub fn wait_for_writers(
+        &mut self,
+        budget: std::time::Duration,
+        should_stop: impl Fn() -> bool + Send + 'static,
+        on_wait: impl FnOnce() + Send + 'static,
+    ) -> Result<()> {
+        self.install_wait_handler(
+            budget,
+            std::time::Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)),
+            should_stop,
+            on_wait,
+        )
+    }
+
+    /// [`Self::wait_for_writers`] with the per-lock floor as a parameter, so
+    /// tests can use one shorter than [`BUSY_TIMEOUT_MS`].
+    pub(crate) fn install_wait_handler(
+        &mut self,
+        budget: std::time::Duration,
+        floor: std::time::Duration,
+        should_stop: impl Fn() -> bool + Send + 'static,
+        on_wait: impl FnOnce() + Send + 'static,
+    ) -> Result<()> {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+        let polls = |d: std::time::Duration| {
+            u64::try_from(d.as_millis() / POLL.as_millis()).unwrap_or(u64::MAX)
+        };
+        let floor_polls = polls(floor);
+        let mut budget_polls = polls(budget);
+        let mut this_wait_polls = 0;
+        let mut on_wait = Some(on_wait);
+        self.conn
+            .busy_handler(Some(move |retry: i32| {
+                if retry == 0 {
+                    this_wait_polls = budget_polls.max(floor_polls);
+                    if let Some(f) = on_wait.take() {
+                        f();
+                    }
+                }
+                if should_stop() || u64::try_from(retry).unwrap_or(u64::MAX) >= this_wait_polls {
+                    return false;
+                }
+                std::thread::sleep(POLL);
+                budget_polls = budget_polls.saturating_sub(1);
+                true
+            }))
+            .context("failed to install the write-lock busy handler")
+    }
+
+    /// Fold the WAL back into the database and reset it to 0 bytes.
+    ///
+    /// Automatic checkpoints leave the WAL file at its peak size until a later
+    /// write resets it, and a long-lived `serve` keeps it open, so call this
+    /// after a write pass. Best effort: it runs on its own connection, waits
+    /// at most [`CHECKPOINT_BUSY_TIMEOUT_MS`] for readers (a TRUNCATE
+    /// checkpoint blocks new writers meanwhile), then leaves the rest to the
+    /// next pass. No-op on an in-memory database.
+    pub fn checkpoint_truncate(&self) {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let res = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_millis(CHECKPOINT_BUSY_TIMEOUT_MS))?;
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        });
+        match res {
+            Ok(0) => {}
+            Ok(_) => tracing::debug!("WAL checkpoint blocked by a reader; WAL not reset"),
+            Err(e) => warn!(error = %e, "WAL checkpoint failed; WAL not reset"),
+        }
     }
 
     /// Refresh the query planner's statistics via `PRAGMA optimize`.

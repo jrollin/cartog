@@ -385,6 +385,11 @@ pub const LEGACY_DB_FILE: &str = ".cartog.db";
 /// to every on-disk connection.
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
 
+/// Milliseconds the post-pass WAL checkpoint waits for readers before skipping.
+///
+/// A TRUNCATE checkpoint blocks new writers while it waits, so it stays short.
+pub(crate) const CHECKPOINT_BUSY_TIMEOUT_MS: u64 = 250;
+
 /// Bytes the `-wal` sidecar is truncated to when a write resets it after a checkpoint
 /// (SQLite default: never truncated).
 ///
@@ -844,9 +849,11 @@ fn migrate(conn: &Connection) {
 
 /// Retry backoff schedule for writes that race with another writer on the
 /// embedding-dimension migration. Multiple cartog processes can each call
-/// `Database::open` and contend on the same DB; `PRAGMA busy_timeout` only
-/// covers single statements, not the full sequence here. Exhausting the
-/// schedule (~2s total) returns the underlying error unchanged.
+/// `Database::open` and contend on the same DB. Write transactions start
+/// `IMMEDIATE`, so `busy_timeout` already covers the sequence; this is a second
+/// bound on top. Each attempt first waits out the connection's busy handler, so
+/// the worst case is 6 waits plus ~2s of backoff (~32s at [`BUSY_TIMEOUT_MS`])
+/// before the error is returned unchanged.
 const MIGRATION_RETRY_BACKOFF_MS: &[u64] = &[50, 100, 250, 500, 1000];
 
 /// Run a fallible rusqlite operation, retrying on `SQLITE_BUSY` /

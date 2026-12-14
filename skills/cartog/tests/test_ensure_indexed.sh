@@ -241,6 +241,16 @@ run_ensure_indexed() {
     )
 }
 
+# The hook keys its session log and last-error file by project root:
+# "<basename>-<cksum of the root>". Default root = the default workdir.
+project_key() {
+    local root="${1:-$TEST_DIR/workdir}"
+    printf '%s-%s' "$(basename "$root" | tr -c 'A-Za-z0-9._\n-' '_' | cut -c1-64)" \
+        "$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
+}
+session_log_file() { printf '%s/session-%s.log' "${CARTOG_LOG_DIR:-}" "$(project_key "${1:-}")"; }
+project_error_file() { printf '%s/last-error-%s' "${CARTOG_LOG_DIR:-}" "$(project_key "${1:-}")"; }
+
 # Wait until the background pipeline finishes so log assertions are stable.
 # Wait for the forked background pipeline to FINISH writing its log.
 #
@@ -258,7 +268,8 @@ run_ensure_indexed() {
 # (stderr) so a genuine hang is distinguishable from a slow-but-fine run.
 wait_for_rag_index() {
     local i=0 cap=300
-    local sess="${CARTOG_LOG_DIR:-}/session.log"
+    local sess
+    sess="$(session_log_file "${1:-}")"
     while ! grep -q '=== .*pipeline exit ' "$sess" 2>/dev/null && [ "$i" -lt "$cap" ]; do
         sleep 0.1
         i=$((i + 1))
@@ -278,7 +289,8 @@ wait_for_rag_index() {
 
 # Read the background session log (stdout/stderr from the background pipeline).
 session_log() {
-    local log_file="${CARTOG_LOG_DIR:-}/session.log"
+    local log_file
+    log_file="$(session_log_file "${1:-}")"
     [ -f "$log_file" ] && cat "$log_file" || true
 }
 
@@ -406,11 +418,11 @@ test_session_log_created() {
     run_ensure_indexed > /dev/null
     wait_for_rag_index
 
-    if [ -f "$CARTOG_LOG_DIR/session.log" ]; then
-        echo "  PASS: session log file exists at $CARTOG_LOG_DIR/session.log"
+    if [ -f "$(session_log_file)" ]; then
+        echo "  PASS: per-project session log exists at $(session_log_file)"
         PASS=$((PASS + 1))
     else
-        echo "  FAIL: session log not found at $CARTOG_LOG_DIR/session.log"
+        echo "  FAIL: per-project session log not found at $(session_log_file)"
         FAIL=$((FAIL + 1))
     fi
     teardown
@@ -460,21 +472,17 @@ MOCK
     run_ensure_indexed > /dev/null
     wait_for_rag_index
 
-    if [ -f "$CARTOG_LOG_DIR/last-error" ]; then
-        echo "  PASS: last-error file created on background failure"
-        PASS=$((PASS + 1))
-    else
-        echo "  FAIL: last-error file missing after background failure"
-        FAIL=$((FAIL + 1))
-    fi
+    assert_file_exists "project last-error created on background failure" \
+        "$(project_error_file)"
     local last_error
-    last_error=$(cat "$CARTOG_LOG_DIR/last-error" 2>/dev/null || echo "")
-    assert_contains "last-error references session log" "session.log" "$last_error"
+    last_error=$(cat "$(project_error_file)" 2>/dev/null || echo "")
+    assert_contains "last-error references the project's session log" \
+        "$(session_log_file)" "$last_error"
     teardown
 }
 
-test_last_error_names_its_project_in_another_session() {
-    echo "TEST: last-error written in one project names that project when surfaced in another"
+test_project_error_stays_with_its_project() {
+    echo "TEST: a project's background failure surfaces only in that project's next session"
     setup
     cat > "$TEST_DIR/bin/cartog" <<'MOCK'
 #!/usr/bin/env bash
@@ -487,19 +495,109 @@ MOCK
     run_ensure_indexed > /dev/null
     wait_for_rag_index
 
-    # Next session runs in another project with a healthy binary.
+    # A session in another project, healthy binary: must not see or consume it.
     create_mock_cartog "0.14.1"
     mkdir -p "$TEST_DIR/other"
     : > "$TEST_DIR/other/.cartog.toml"
-    local output
-    output=$(run_ensure_indexed "$TEST_DIR/other")
-    wait_for_rag_index
+    local other_output
+    other_output=$(run_ensure_indexed "$TEST_DIR/other")
+    wait_for_rag_index "$TEST_DIR/other"
+    assert_not_contains "other project shows no banner" \
+        "Previous cartog background task failed" "$other_output"
 
+    # Back in the failing project: the banner shows once, with its detail.
+    local output
+    output=$(run_ensure_indexed)
+    wait_for_rag_index
     assert_contains "banner names the failing project" \
         "Previous cartog background task failed (project: $TEST_DIR/workdir):" "$output"
     assert_contains "banner keeps the failure detail" "pipeline exit 1" "$output"
     assert_eq "raw project line not echoed" "0" \
         "$(printf '%s\n' "$output" | grep -c '^project: ' || true)"
+    teardown
+}
+
+test_successful_pipeline_clears_an_older_project_error() {
+    echo "TEST: a successful background run clears a failure left by an earlier session"
+    setup
+    # The mock foreground index writes the stale error after F1 has run, dated
+    # in the past so it predates the pipeline's start marker.
+    cat > "$TEST_DIR/bin/cartog" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "cartog 0.14.1"; exit 0; fi
+echo "$@" >> "$CARTOG_TEST_LOG"
+if [ "$1" = "index" ]; then
+    printf 'project: %s\nSee log (pipeline exit 1).\n' "$PWD" > "$STALE_ERROR_FILE"
+    touch -t 202001010000 "$STALE_ERROR_FILE"
+fi
+exit 0
+MOCK
+    chmod +x "$TEST_DIR/bin/cartog"
+    STALE_ERROR_FILE="$(project_error_file)"
+    export STALE_ERROR_FILE
+    run_ensure_indexed > /dev/null
+    wait_for_rag_index
+    unset STALE_ERROR_FILE
+
+    if [ ! -f "$(project_error_file)" ]; then
+        echo "  PASS: stale project error removed by the successful run"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: stale project error survived a successful run"
+        FAIL=$((FAIL + 1))
+    fi
+    teardown
+}
+
+test_successful_pipeline_keeps_an_error_written_while_it_ran() {
+    echo "TEST: a successful background run keeps a failure another session wrote meanwhile"
+    setup
+    # The mock rag index writes the error mid-pipeline, as a concurrent
+    # session's failed foreground index would.
+    cat > "$TEST_DIR/bin/cartog" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "cartog 0.14.1"; exit 0; fi
+echo "$@" >> "$CARTOG_TEST_LOG"
+if [ "$1" = "rag" ] && [ "$2" = "index" ]; then
+    printf 'project: %s\ncartog index . failed (exit 1).\n' "$PWD" > "$STALE_ERROR_FILE"
+fi
+exit 0
+MOCK
+    chmod +x "$TEST_DIR/bin/cartog"
+    STALE_ERROR_FILE="$(project_error_file)"
+    export STALE_ERROR_FILE
+    run_ensure_indexed > /dev/null
+    wait_for_rag_index
+    unset STALE_ERROR_FILE
+
+    if [ -f "$(project_error_file)" ]; then
+        echo "  PASS: concurrent session's error kept for its banner"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: successful run deleted an error written after it started"
+        FAIL=$((FAIL + 1))
+    fi
+    teardown
+}
+
+test_long_project_name_keeps_file_names_valid() {
+    echo "TEST: a 240-byte project folder name still gets a session log"
+    setup
+    create_mock_cartog "0.14.1"
+    local long_root
+    long_root="$TEST_DIR/$(printf 'a%.0s' $(seq 1 240))"
+    mkdir -p "$long_root"
+    : > "$long_root/.cartog.toml"
+    run_ensure_indexed "$long_root" > /dev/null
+    wait_for_rag_index "$long_root"
+
+    if [ -f "$(session_log_file "$long_root")" ]; then
+        echo "  PASS: session log written under a bounded name"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: no session log for a long project name"
+        FAIL=$((FAIL + 1))
+    fi
     teardown
 }
 
@@ -737,7 +835,7 @@ test_missing_binary_lock_held_records_last_error() {
     assert_contains "user-visible warning about concurrent session" \
         "Another cartog session is already" "$output"
     assert_file_exists "last-error written so next session surfaces it" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     # No install.sh ran (lock held the fork off).
     if [ -s "$TEST_DIR/install.log" ]; then
         echo "  FAIL: install.sh ran despite lock contention"
@@ -776,7 +874,7 @@ test_fork_background_rejects_undefined_function() {
     assert_eq "fork_background returns non-zero on undefined function" "2" "$rc"
     assert_contains "stderr names the missing function" "run_typo_does_not_exist" "$err"
     assert_file_exists "last-error written for the typo" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     teardown
 }
 
@@ -793,7 +891,7 @@ test_missing_binary_install_failure_records_last_error() {
     # Hook still exits 0 — background failure is a soft signal.
     assert_eq "hook exits 0 even on background install failure" "0" "$rc"
     assert_file_exists "last-error written on background failure" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     # No cartog commands ran (binary was never installed).
     if [ -s "$CARTOG_TEST_LOG" ]; then
         echo "  FAIL: cartog commands ran despite install failure"
@@ -881,7 +979,7 @@ test_install_to_unreachable_dir_records_last_error() {
 
     assert_eq "hook still exits 0" "0" "$rc"
     assert_file_exists "last-error written on PATH probe failure" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     local log
     log=$(session_log)
     assert_contains "session log explains PATH problem" \
@@ -1764,8 +1862,9 @@ test_readonly_cache_dir_fallback() {
     echo "TEST: unwritable XDG_CACHE_HOME falls back to /tmp for session log"
     setup
     create_mock_cartog "0.14.1"
-    local tmp_log="/tmp/session.log"
-    rm -f "$tmp_log" "/tmp/last-error"
+    local tmp_log
+    tmp_log="/tmp/session-$(project_key "$TEST_DIR").log"
+    rm -f "$tmp_log" "/tmp/last-error-$(project_key "$TEST_DIR")"
     # cd $TEST_DIR (not $TEST_DIR/workdir) — ensure .cartog.toml is present there
     # so the no-toml gate doesn't short-circuit before the log-fallback path.
     : > "$TEST_DIR/.cartog.toml"
@@ -1780,14 +1879,14 @@ test_readonly_cache_dir_fallback() {
         cd "$TEST_DIR"
         bash "$ENSURE_SCRIPT" 2>&1
     )
-    # Wait for the fallback /tmp/session.log to be written by the background pipeline.
+    # Wait for the fallback /tmp session log to be written by the background pipeline.
     local i=0
     while [ ! -f "$tmp_log" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
     rmdir /tmp/cartog-rag-index.lock 2>/dev/null || true
 
     assert_contains "script completed despite unwritable cache" "cartog index ready" "$output"
     assert_file_exists "fallback session.log under /tmp" "$tmp_log"
-    rm -f "$tmp_log" "/tmp/last-error"
+    rm -f "$tmp_log" "/tmp/last-error-$(project_key "$TEST_DIR")"
     teardown
 }
 
@@ -1856,7 +1955,7 @@ TOML
     assert_contains "index failure surfaced on stderr" \
         "cartog index failed" "$output"
     assert_file_exists "last-error written by foreground failure" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     # Crucial: background pipeline must have run.
     if grep -q '^rag setup' "$CARTOG_TEST_LOG" && grep -q '^rag index ' "$CARTOG_TEST_LOG"; then
         echo "  PASS: background pipeline ran despite foreground index failure"
@@ -2058,9 +2157,9 @@ MOCK
         FAIL=$((FAIL + 1))
     fi
     assert_file_exists "foreground failure recorded in last-error" \
-        "$CARTOG_LOG_DIR/last-error"
+        "$(project_error_file)"
     assert_eq "last-error line 1 names the project" "project: $TEST_DIR/workdir" \
-        "$(head -n 1 "$CARTOG_LOG_DIR/last-error" 2>/dev/null || true)"
+        "$(head -n 1 "$(project_error_file)" 2>/dev/null || true)"
     teardown
 }
 
@@ -2172,7 +2271,12 @@ test_last_error_surfaces_next_session
 echo ""
 test_background_failure_writes_last_error
 echo ""
-test_last_error_names_its_project_in_another_session
+test_project_error_stays_with_its_project
+test_successful_pipeline_clears_an_older_project_error
+echo ""
+test_successful_pipeline_keeps_an_error_written_while_it_ran
+echo ""
+test_long_project_name_keeps_file_names_valid
 echo ""
 test_background_rag_index_gets_progress_heartbeat
 echo ""

@@ -9,9 +9,11 @@ pub(super) fn test_symbol(name: &str, kind: SymbolKind, file: &str, line: u32) -
 mod atomicity;
 mod crud;
 mod errors;
+mod locking;
 mod migration;
 mod normalize;
 mod rag;
 mod resolution;
 mod resolution_state;
 mod traversal;
+mod wal;
