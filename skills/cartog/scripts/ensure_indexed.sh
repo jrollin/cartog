@@ -82,7 +82,8 @@ fi
 # One log and one error file per project: a failure surfaces in the project
 # it came from, and the log holds only that project's runs (LOCK_DIR already
 # keeps background pipelines of different projects from overlapping).
-_project_name="$(basename "$PROJECT_ROOT" | tr -c 'A-Za-z0-9._\n-' '_')"
+# 64 bytes keeps "session-<name>-<hash>.log" under the 255-byte file name limit.
+_project_name="$(basename "$PROJECT_ROOT" | tr -c 'A-Za-z0-9._\n-' '_' | cut -c1-64)"
 _project_hash="$(printf '%s' "$PROJECT_ROOT" | cksum | cut -d ' ' -f 1)"
 PROJECT_KEY="${_project_name:-root}-${_project_hash}"
 SESSION_LOG="$SESSION_LOG_DIR/session-$PROJECT_KEY.log"
@@ -93,6 +94,18 @@ LAST_ERROR_FILE="$SESSION_LOG_DIR/last-error"
 write_last_error() {
     # shellcheck disable=SC2059
     { printf 'project: %s\n' "$PROJECT_ROOT"; printf "$@"; } > "$PROJECT_ERROR_FILE"
+}
+# Touch a marker before a pipeline runs; pass it to clear_stale_project_error.
+new_pipeline_marker() {
+    mktemp "${TMPDIR:-/tmp}/cartog-pipeline.XXXXXX" 2>/dev/null || true
+}
+# After a successful run: clear the project error only if it predates the
+# run's marker, so a concurrent session's later failure keeps its banner.
+clear_stale_project_error() {
+    [ -n "$1" ] || return 0
+    if [ "$PROJECT_ERROR_FILE" -ot "$1" ]; then
+        rm -f "$PROJECT_ERROR_FILE" 2>/dev/null || true
+    fi
 }
 # printf-style, no project line: a self-update failure is machine-wide.
 write_machine_error() {
@@ -288,7 +301,8 @@ warn_if_drifted() {
 
 # Background pipeline (steady-state): RAG setup → RAG index.
 run_background_pipeline() {
-    local pipeline_rc=0
+    local pipeline_rc=0 marker
+    marker="$(new_pipeline_marker)"
     APPLY_ERROR_WRITTEN=0
     {
         echo "=== cartog session log $(date '+%Y-%m-%d %H:%M:%S') ==="
@@ -314,10 +328,10 @@ run_background_pipeline() {
     if [ "$pipeline_rc" -ne 0 ] && [ "${APPLY_ERROR_WRITTEN:-0}" -eq 0 ]; then
         write_last_error 'See %s for details (pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
     elif [ "$pipeline_rc" -eq 0 ] && [ "${index_rc:-0}" -eq 0 ]; then
-        # An older failure is stale now, even one a concurrent session in this
-        # project has not shown yet; this session's own F4 failure is kept.
-        rm -f "$PROJECT_ERROR_FILE" 2>/dev/null || true
+        # index_rc: this session's own F4 failure is kept.
+        clear_stale_project_error "$marker"
     fi
+    rm -f "$marker" 2>/dev/null || true
     return "$pipeline_rc"
 }
 
@@ -331,7 +345,8 @@ run_background_pipeline() {
 #        foreground (so we don't auto-index a project the user hasn't opted into).
 run_install_pipeline() {
     local do_index="${1:-1}"
-    local pipeline_rc=0
+    local pipeline_rc=0 marker
+    marker="$(new_pipeline_marker)"
     {
         echo "=== cartog install + first-index $(date '+%Y-%m-%d %H:%M:%S') ==="
         echo "--- B0: install.sh ---"
@@ -387,8 +402,9 @@ run_install_pipeline() {
     if [ "$pipeline_rc" -ne 0 ]; then
         write_last_error 'See %s for details (install pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
     else
-        rm -f "$PROJECT_ERROR_FILE" 2>/dev/null || true
+        clear_stale_project_error "$marker"
     fi
+    rm -f "$marker" 2>/dev/null || true
     return "$pipeline_rc"
 }
 

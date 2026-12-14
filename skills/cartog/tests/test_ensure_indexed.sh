@@ -245,7 +245,7 @@ run_ensure_indexed() {
 # "<basename>-<cksum of the root>". Default root = the default workdir.
 project_key() {
     local root="${1:-$TEST_DIR/workdir}"
-    printf '%s-%s' "$(basename "$root" | tr -c 'A-Za-z0-9._\n-' '_')" \
+    printf '%s-%s' "$(basename "$root" | tr -c 'A-Za-z0-9._\n-' '_' | cut -c1-64)" \
         "$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
 }
 session_log_file() { printf '%s/session-%s.log' "${CARTOG_LOG_DIR:-}" "$(project_key "${1:-}")"; }
@@ -520,14 +520,15 @@ MOCK
 test_successful_pipeline_clears_an_older_project_error() {
     echo "TEST: a successful background run clears a failure left by an earlier session"
     setup
-    # The mock rag index writes the stale error itself, as a concurrent session
-    # would after this one's F1 ran, so the success always comes after it.
+    # The mock foreground index writes the stale error after F1 has run, dated
+    # in the past so it predates the pipeline's start marker.
     cat > "$TEST_DIR/bin/cartog" <<'MOCK'
 #!/usr/bin/env bash
 if [ "$1" = "--version" ]; then echo "cartog 0.14.1"; exit 0; fi
 echo "$@" >> "$CARTOG_TEST_LOG"
-if [ "$1" = "rag" ] && [ "$2" = "index" ]; then
+if [ "$1" = "index" ]; then
     printf 'project: %s\nSee log (pipeline exit 1).\n' "$PWD" > "$STALE_ERROR_FILE"
+    touch -t 202001010000 "$STALE_ERROR_FILE"
 fi
 exit 0
 MOCK
@@ -543,6 +544,58 @@ MOCK
         PASS=$((PASS + 1))
     else
         echo "  FAIL: stale project error survived a successful run"
+        FAIL=$((FAIL + 1))
+    fi
+    teardown
+}
+
+test_successful_pipeline_keeps_an_error_written_while_it_ran() {
+    echo "TEST: a successful background run keeps a failure another session wrote meanwhile"
+    setup
+    # The mock rag index writes the error mid-pipeline, as a concurrent
+    # session's failed foreground index would.
+    cat > "$TEST_DIR/bin/cartog" <<'MOCK'
+#!/usr/bin/env bash
+if [ "$1" = "--version" ]; then echo "cartog 0.14.1"; exit 0; fi
+echo "$@" >> "$CARTOG_TEST_LOG"
+if [ "$1" = "rag" ] && [ "$2" = "index" ]; then
+    printf 'project: %s\ncartog index . failed (exit 1).\n' "$PWD" > "$STALE_ERROR_FILE"
+fi
+exit 0
+MOCK
+    chmod +x "$TEST_DIR/bin/cartog"
+    STALE_ERROR_FILE="$(project_error_file)"
+    export STALE_ERROR_FILE
+    run_ensure_indexed > /dev/null
+    wait_for_rag_index
+    unset STALE_ERROR_FILE
+
+    if [ -f "$(project_error_file)" ]; then
+        echo "  PASS: concurrent session's error kept for its banner"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: successful run deleted an error written after it started"
+        FAIL=$((FAIL + 1))
+    fi
+    teardown
+}
+
+test_long_project_name_keeps_file_names_valid() {
+    echo "TEST: a 240-byte project folder name still gets a session log"
+    setup
+    create_mock_cartog "0.14.1"
+    local long_root
+    long_root="$TEST_DIR/$(printf 'a%.0s' $(seq 1 240))"
+    mkdir -p "$long_root"
+    : > "$long_root/.cartog.toml"
+    run_ensure_indexed "$long_root" > /dev/null
+    wait_for_rag_index "$long_root"
+
+    if [ -f "$(session_log_file "$long_root")" ]; then
+        echo "  PASS: session log written under a bounded name"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: no session log for a long project name"
         FAIL=$((FAIL + 1))
     fi
     teardown
@@ -2220,6 +2273,10 @@ test_background_failure_writes_last_error
 echo ""
 test_project_error_stays_with_its_project
 test_successful_pipeline_clears_an_older_project_error
+echo ""
+test_successful_pipeline_keeps_an_error_written_while_it_ran
+echo ""
+test_long_project_name_keeps_file_names_valid
 echo ""
 test_background_rag_index_gets_progress_heartbeat
 echo ""

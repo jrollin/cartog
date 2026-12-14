@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::progress::{
     install_cancel_probe, spinner_callback, stop_spinner, Spinner, SpinnerSafeWriter,
@@ -111,8 +111,16 @@ pub fn cmd_rag_index(
         );
         },
     )?;
-    db.reconcile_embedding_fingerprint(&rag::fingerprint_of(provider.as_ref()))
-        .context("failed to reconcile embedding fingerprint")?;
+    if let Err(e) = db.reconcile_embedding_fingerprint(&rag::fingerprint_of(provider.as_ref())) {
+        // A Ctrl-C during its lock wait surfaces as SQLITE_BUSY, not the cancel error.
+        if cancel() {
+            if !json {
+                eprintln!("Cancelled before indexing; the index was left unchanged.");
+            }
+            return Ok(());
+        }
+        return Err(e.context("failed to reconcile embedding fingerprint"));
+    }
 
     // Progress on stderr; `Spinner::start` self-gates (TTY or CARTOG_PROGRESS).
     let spinner = Spinner::start("Indexing code graph").map(Arc::new);
