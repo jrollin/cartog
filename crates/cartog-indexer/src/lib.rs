@@ -638,6 +638,7 @@ pub fn index_directory(
     // the planner against misplans like the tier-2 quadratic in #110.
     if did_work {
         db.optimize()?;
+        db.checkpoint_truncate();
     }
 
     Ok(result)

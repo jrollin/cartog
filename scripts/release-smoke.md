@@ -50,7 +50,7 @@ Expected:
 Goal: confirm the background install completed and MCP picks up the binary.
 
 1. Wait ~30 seconds for the background install to finish (watch
-   `~/.cache/cartog/session.log` if you want to see it land).
+   `~/.cache/cartog/session-<project>-<hash>.log` if you want to see it land).
 2. Restart Claude Code.
 3. Ask the same code-graph question.
 

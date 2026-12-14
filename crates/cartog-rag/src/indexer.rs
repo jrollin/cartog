@@ -355,6 +355,9 @@ pub fn index_embeddings<P: EmbeddingProvider + ?Sized>(
         "embedding_format_version",
         &EMBEDDING_FORMAT_VERSION.to_string(),
     )?;
+    if result.symbols_embedded > 0 {
+        db.checkpoint_truncate();
+    }
 
     info!(
         "Done: {} embedded, {} skipped ({processed}/{total} processed)",

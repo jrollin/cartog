@@ -120,7 +120,8 @@ overlap.
   slow query does hold the DB mutex for its duration (relevant to any future
   feature that adds a *second* caller of that mutex).
 - SQLite WAL gives concurrent **readers** + one writer; reader-vs-checkpoint and
-  writer-vs-writer contention is bounded by `busy_timeout` (5 s).
+  writer-vs-writer contention is bounded by `busy_timeout` (5 s). Write
+  transactions start as `BEGIN IMMEDIATE` so that wait covers them too.
 
 **Impact.** The runtime never blocks; tool calls stay concurrent. Safety: the
 mutex is locked **inside** the blocking closure and released before `.await`

@@ -14,16 +14,18 @@ set -euo pipefail
 #       SessionStart command).
 #   F4. `cartog index .` (incremental, typically <1s for unchanged trees).
 #
-# Background (forked into one subshell, logged to ~/.cache/cartog/session.log):
+# Background (forked into one subshell, logged to the project's
+# ~/.cache/cartog/session-<project>-<hash>.log):
 #   B0. Deferred update: arm the plugin pin when drifted and not yet armed
 #       (converges even if SessionEnd never runs), else apply an armed intent.
 #   B1. cartog rag setup — download cross-encoder reranker (~150MB, first time).
 #   B2. cartog rag index . — embed symbols for vector search.
 #
 # Failures during the background pipeline (or, separately, the foreground
-# index) are written to ~/.cache/cartog/last-error, tagged with the project
-# root (self-update failures are machine-wide, so untagged), and surfaced on
-# the next SessionStart (in whichever project it runs).
+# index) are written to the project's ~/.cache/cartog/last-error-<project>-<hash>
+# and surfaced on the next SessionStart in that project; a later successful
+# pipeline clears it. Self-update failures are machine-wide: they go to
+# ~/.cache/cartog/last-error and surface in whichever project starts next.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)" || SCRIPT_DIR="."
 LOCK_DIR="${CARTOG_LOCK_DIR:-/tmp/cartog-rag-index.lock}"
@@ -34,7 +36,7 @@ LOCK_DIR="${CARTOG_LOCK_DIR:-/tmp/cartog-rag-index.lock}"
 # leave GIT_ROOT unset, causing the gate to miss a git-root .cartog.toml
 # when run from a subdirectory.)
 GIT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || true
-# Names the project in last-error, which lives in a cache dir shared by all projects.
+# Keys the per-project session log and last-error file below.
 PROJECT_ROOT="${GIT_ROOT:-$PWD}"
 
 # Resolve the database path using the same priority as the Rust binary:
@@ -77,12 +79,20 @@ SESSION_LOG_DIR="${CARTOG_LOG_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/cartog}"
 if ! mkdir -p "$SESSION_LOG_DIR" 2>/dev/null; then
     SESSION_LOG_DIR="/tmp"
 fi
-SESSION_LOG="$SESSION_LOG_DIR/session.log"
+# One log and one error file per project: a failure surfaces in the project
+# it came from, and the log holds only that project's runs (LOCK_DIR already
+# keeps background pipelines of different projects from overlapping).
+_project_name="$(basename "$PROJECT_ROOT" | tr -c 'A-Za-z0-9._\n-' '_')"
+_project_hash="$(printf '%s' "$PROJECT_ROOT" | cksum | cut -d ' ' -f 1)"
+PROJECT_KEY="${_project_name:-root}-${_project_hash}"
+SESSION_LOG="$SESSION_LOG_DIR/session-$PROJECT_KEY.log"
+PROJECT_ERROR_FILE="$SESSION_LOG_DIR/last-error-$PROJECT_KEY"
+# Machine-wide (self-update) errors, plus files left by older plugin versions.
 LAST_ERROR_FILE="$SESSION_LOG_DIR/last-error"
 # printf-style; prefixes the project line the F1 banner reads back.
 write_last_error() {
     # shellcheck disable=SC2059
-    { printf 'project: %s\n' "$PROJECT_ROOT"; printf "$@"; } > "$LAST_ERROR_FILE"
+    { printf 'project: %s\n' "$PROJECT_ROOT"; printf "$@"; } > "$PROJECT_ERROR_FILE"
 }
 # printf-style, no project line: a self-update failure is machine-wide.
 write_machine_error() {
@@ -99,12 +109,14 @@ APPLY_MARKER_FILE="$SESSION_LOG_DIR/apply-in-progress"
 # F1: surface any error from the previous session's background pipeline.
 # stdout (not stderr): SessionStart stdout reaches the user via the model's
 # context; stderr is discarded when the hook exits 0.
-# Line 1 "project: <root>" names the failing project (the banner may show in
-# another one); a self-update failure or a file from an older plugin has none.
-if [ -f "$LAST_ERROR_FILE" ]; then
+# Reads this project's file, then the machine-wide one. Line 1 "project: <root>"
+# names the failing project; a self-update failure has none. A machine-wide file
+# from an older plugin may name another project.
+for _err_file in "$PROJECT_ERROR_FILE" "$LAST_ERROR_FILE"; do
+    [ -f "$_err_file" ] || continue
     # One read: another session may rewrite the file between two.
-    _err_record="$(cat "$LAST_ERROR_FILE" 2>/dev/null)" || _err_record=""
-    rm -f "$LAST_ERROR_FILE" || true
+    _err_record="$(cat "$_err_file" 2>/dev/null)" || _err_record=""
+    rm -f "$_err_file" || true
     _err_first="${_err_record%%$'\n'*}"
     _err_project="${_err_first#project: }"
     if [ "$_err_first" != "$_err_project" ] && [ -n "$_err_project" ]; then
@@ -114,7 +126,7 @@ if [ -f "$LAST_ERROR_FILE" ]; then
         echo "Previous cartog background task failed:"
         [ -z "$_err_record" ] || printf '%s\n' "$_err_record"
     fi
-fi
+done
 
 # F1b: surface (and clear) a completed deferred update from the last session.
 # Guard cat and rm: under `set -e`, an unreadable file (passes -f) or an
@@ -297,10 +309,14 @@ run_background_pipeline() {
         echo "=== pipeline exit $pipeline_rc ==="
     } >> "$SESSION_LOG" 2>&1
 
-    # Don't clobber B0's specific, actionable update-failure message with the
-    # generic pipeline summary.
+    # B0's actionable update-failure message already points at this log; skip
+    # a second, generic banner for the same run.
     if [ "$pipeline_rc" -ne 0 ] && [ "${APPLY_ERROR_WRITTEN:-0}" -eq 0 ]; then
         write_last_error 'See %s for details (pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
+    elif [ "$pipeline_rc" -eq 0 ] && [ "${index_rc:-0}" -eq 0 ]; then
+        # An older failure is stale now, even one a concurrent session in this
+        # project has not shown yet; this session's own F4 failure is kept.
+        rm -f "$PROJECT_ERROR_FILE" 2>/dev/null || true
     fi
     return "$pipeline_rc"
 }
@@ -370,6 +386,8 @@ run_install_pipeline() {
 
     if [ "$pipeline_rc" -ne 0 ]; then
         write_last_error 'See %s for details (install pipeline exit %d).\n' "$SESSION_LOG" "$pipeline_rc"
+    else
+        rm -f "$PROJECT_ERROR_FILE" 2>/dev/null || true
     fi
     return "$pipeline_rc"
 }

@@ -161,7 +161,7 @@ the background pipeline completes.
 
 > **First run**: tier 2 downloads ~230MB of ONNX models (cached in `~/.cache/cartog/models/`)
 > in the background. Search keeps working at tier 1 in the meantime; logs go to
-> `~/.cache/cartog/session.log`. Subsequent runs are instant.
+> `~/.cache/cartog/session-<project>-<hash>.log`. Subsequent runs are instant.
 
 ## Database Location
 

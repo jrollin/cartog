@@ -2,12 +2,15 @@
 //! `rag index` (embed the graph), `rag search` (hybrid FTS5 + vector), and
 //! `context` (token-budgeted task bundle).
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use super::progress::{install_cancel_probe, spinner_callback, stop_spinner, Spinner};
+use super::progress::{
+    install_cancel_probe, spinner_callback, stop_spinner, Spinner, SpinnerSafeWriter,
+};
 use super::shared::{empty_index_hint, open_db, open_db_create, output};
 use cartog_core::Compact;
 use cartog_indexer as indexer;
@@ -73,6 +76,9 @@ pub fn cmd_rag_setup(json: bool, provider_config: &rag::EmbeddingProviderConfig)
     })
 }
 
+/// How long, in total, `cartog rag index` waits for other writers' locks.
+const RAG_INDEX_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Build embedding index for semantic search.
 #[allow(clippy::too_many_arguments)] // thin CLI adapter; each arg is a distinct config source
 pub fn cmd_rag_index(
@@ -88,9 +94,23 @@ pub fn cmd_rag_index(
     let root = Path::new(path);
     // Install the handler first so Ctrl-C also covers the (potentially long,
     // first-run) embedding-model download inside create_embedding_provider.
-    let cancel = install_cancel_probe();
+    let cancel = Arc::new(install_cancel_probe());
     let mut provider = rag::create_embedding_provider(provider_config)?;
-    let db = open_db_create(db_path, provider.dimension())?;
+    let mut db = open_db_create(db_path, provider.dimension())?;
+    // A batch run (the plugin starts it in the background) outlasts a first
+    // `cartog index` holding the lock through LSP instead of failing after 5 s.
+    let stop = Arc::clone(&cancel);
+    db.wait_for_writers(
+        RAG_INDEX_LOCK_WAIT,
+        move || stop(),
+        || {
+            let _ = writeln!(
+            SpinnerSafeWriter,
+            "note: another cartog process is writing to this index; waiting up to {} min in total",
+            RAG_INDEX_LOCK_WAIT.as_secs() / 60
+        );
+        },
+    )?;
     db.reconcile_embedding_fingerprint(&rag::fingerprint_of(provider.as_ref()))
         .context("failed to reconcile embedding fingerprint")?;
 
@@ -99,7 +119,7 @@ pub fn cmd_rag_index(
     let ix_cb = spinner_callback(&spinner, indexer::ProgressUpdate::label);
     let ix_cb_ref: Option<indexer::ProgressCallback<'_>> =
         ix_cb.as_ref().map(|f| f as &(dyn Fn(_) + Send + Sync));
-    let ix_cancel: indexer::CancelProbe<'_> = &cancel;
+    let ix_cancel: indexer::CancelProbe<'_> = &*cancel;
     let index_res = indexer::index_directory(
         &db,
         root,
@@ -115,7 +135,8 @@ pub fn cmd_rag_index(
     stop_spinner(spinner);
     match index_res {
         Ok(_) => {}
-        Err(e) if indexer::is_cancelled(&e) => {
+        // A Ctrl-C during a lock wait surfaces as SQLITE_BUSY, not the cancel error.
+        Err(e) if indexer::is_cancelled(&e) || cancel() => {
             if !json {
                 eprintln!("Indexing cancelled; the index was left unchanged.");
             }
@@ -128,7 +149,7 @@ pub fn cmd_rag_index(
     let rag_cb = spinner_callback(&spinner, rag::indexer::ProgressUpdate::label);
     let rag_cb_ref: Option<rag::indexer::ProgressCallback<'_>> =
         rag_cb.as_ref().map(|f| f as &(dyn Fn(_) + Send + Sync));
-    let rag_cancel: rag::indexer::CancelProbe<'_> = &cancel;
+    let rag_cancel: rag::indexer::CancelProbe<'_> = &*cancel;
     let embed_res =
         rag::indexer::index_embeddings(&db, provider.as_mut(), force, rag_cb_ref, Some(rag_cancel));
     drop(rag_cb);
@@ -137,7 +158,7 @@ pub fn cmd_rag_index(
         Ok(r) => r,
         // Flushed batches persist on an incremental run; a --force/upgrade run
         // cleared up front, so re-run to rebuild. Either way, re-run to finish.
-        Err(e) if indexer::is_cancelled(&e) => {
+        Err(e) if indexer::is_cancelled(&e) || cancel() => {
             if !json {
                 eprintln!("Embedding cancelled; re-run to finish.");
             }
