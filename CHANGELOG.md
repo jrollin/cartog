@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.38.0] - 2026-12-14
+
+### Bug Fixes
+
+- **db**: Wait for the write lock instead of failing at once ([`e93862b`](https://github.com/jrollin/cartog/commit/e93862b18d6221c3c86b6b0f21fc0720b18ca138))
+- Address review comments on lock cancel, hook error clear and key length ([`bce12ed`](https://github.com/jrollin/cartog/commit/bce12edfeba0d155cf0ff347280fec6e0e485558))
+
 ## [0.37.0] - 2026-12-10
 
 ### Bug Fixes
