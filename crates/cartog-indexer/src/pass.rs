@@ -122,13 +122,8 @@ pub(crate) fn store_parsed_file(
         db.delete_symbols_in_tx(&diff.removed)?;
         result.symbols_removed += diff.removed.len() as u32;
 
-        let mut changed: Vec<cartog_core::Symbol> = Vec::with_capacity(
-            diff.added.len() + diff.modified.len() + diff.children_changed.len(),
-        );
-        changed.extend(diff.added.iter().map(|&i| symbols[i].clone()));
-        changed.extend(diff.modified.iter().map(|&i| symbols[i].clone()));
-        changed.extend(diff.children_changed.iter().map(|&i| symbols[i].clone()));
-        db.insert_symbols_in_tx(&changed)?;
+        // Unchanged symbols too: an edit above one moves it without changing its hash.
+        db.insert_symbols_in_tx(symbols)?;
 
         // A modified symbol keeps its stable id, so its old embedding lingers
         // and `symbols_needing_embeddings` would skip it — drop the drifted
