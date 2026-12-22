@@ -7,6 +7,7 @@ mod jobs;
 mod merkle;
 mod progress;
 mod redaction;
+mod seeded;
 mod sfc;
 mod wal;
 mod walk_filter;

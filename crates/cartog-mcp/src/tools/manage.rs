@@ -1,6 +1,6 @@
 //! MCP management tool: cartog_update.
 
-use rmcp::{tool, tool_router, ErrorData as McpError};
+use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ErrorData as McpError};
 
 use crate::types::*;
 use crate::*;
@@ -48,7 +48,10 @@ impl CartogServer {
         ),
         output_schema = output_schema_for::<UpdateResult>()
     )]
-    pub(crate) async fn cartog_update(&self) -> Result<CallToolResult, McpError> {
+    pub(crate) async fn cartog_update(
+        &self,
+        Parameters(_): Parameters<NoParams>,
+    ) -> Result<CallToolResult, McpError> {
         let pin = self.plugin_pin.as_ref().map(|p| p.version.clone());
         let plugin = pin.is_some();
         tokio::task::spawn_blocking(move || {

@@ -150,3 +150,23 @@ fn hierarchy_entry_serializes() {
     assert!(json.contains("\"Dog\""));
     assert!(json.contains("\"Animal\""));
 }
+
+#[test]
+fn seeded_index_warns_until_a_pass_updates_it() {
+    let db = Database::open_memory().expect("in-memory DB");
+    let text = |db: &Database| {
+        let out = tool_response(db, "", "[]".into(), None, "cartog_search", 0, None).unwrap();
+        serde_json::to_string(&out).unwrap()
+    };
+
+    db.set_metadata(cartog_db::RESOLVE_PENDING_KEY, "1")
+        .unwrap();
+    let pending = text(&db);
+    db.delete_metadata(cartog_db::RESOLVE_PENDING_KEY).unwrap();
+
+    assert!(
+        pending.contains("copied from the main checkout"),
+        "{pending}"
+    );
+    assert!(!text(&db).contains("copied from the main checkout"));
+}

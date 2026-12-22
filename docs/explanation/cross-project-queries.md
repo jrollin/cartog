@@ -1,10 +1,8 @@
 # Cross-project queries
 
-**Status:** design proposal, not implemented. Rougher than
-[the project registry](project-registry.md), steps 4-7 are sketched to fix
-their boundaries and dependencies, and each needs its own review before
-implementation. Marked `[NEEDS REVIEW]` where a claim rests on an unverified
-assumption.
+**Status:** steps 4 and 6 are implemented, both grouped per project. Steps 5 and 7 are design
+proposals. Their sections are sketches that fix boundaries and dependencies, and each needs its own
+review before implementation. `[NEEDS REVIEW]` marks a claim that rests on an unverified assumption.
 
 Steps 1-3 (registry, `cartog_list_projects`, descriptions) are specified
 separately in [project-registry.md](project-registry.md). This document covers
@@ -14,12 +12,12 @@ what comes after, and deliberately gates most of it on measurement.
 |------|------|------|------|
 | 4 | Federated exact-symbol `search` | medium | steps 1-2 |
 | 5 | Cross-service contract edges | large | own design; the differentiating feature |
-| 6 | Federated `rag_search` | medium-large | needs cross-DB score normalization + benchmark proof |
+| 6 | Federated `rag_search` | implemented, grouped | a merged ranking still needs benchmark proof |
 | 7 | Shared read-only multi-project server | medium | needs N × idle-footprint measurement |
 
 The ordering is not a roadmap. Step 5 is the most valuable and the most
-independent; steps 6 and 7 may never be built, and the doc says under what
-evidence they should be dropped.
+independent. Step 7 may never be built: the `project` argument of the read
+tools already routes one server to any registered project.
 
 ## Inherited prerequisites
 
@@ -45,13 +43,13 @@ Step 5 does not inherit these (it touches the indexer, not cross-DB reads).
 ## Step 4, federated exact-symbol search
 
 > **Status: implemented.** `cartog search --all` (CLI) and `cartog_search_all`
-> (the 18th MCP tool, hidden unless `[mcp] federated = true` / `serve --federated`). Resolved as designed below: fan out to each project's
+> (the 18th MCP tool, hidden unless cross-project access is on). Resolved as designed below: fan out to each project's
 > database read-only, group results per project, no merged ranking and no
 > merged database. [Open question 1](#open-questions) was settled by taking the
 > grouped presentation, which needs no ranking benchmark. Filters are
 > `--under <path>` and `--lang <lang>`, both keyed on columns the registry
-> already stores (so no schema change), with `--max-projects` (default 10)
-> bounding the fan-out.
+> already stores (so no schema change). Every eligible project is queried;
+> `--max-projects` is an optional cap.
 >
 > The select-and-query logic is **duplicated** between
 > `crates/cartog/src/commands/search_all.rs` and
@@ -144,7 +142,10 @@ Mechanics:
 | `outline` | no | inherently one file |
 | `refs`, `callees`, `impact`, `trace`, `hierarchy` | no | traverse edges, which stop at the repo boundary, cross-project traversal needs step 5 |
 | `stats`, `map` | aggregate only | a rollup, not a merge |
-| `rag_search`, `context` | no | step 6 |
+| `rag_search`, `context` | `rag_search` yes, grouped | step 6 |
+
+Every read tool can also be pointed at one other project with `project`. That is routing, not
+federation: the traversal still stops at that project's boundary.
 
 Worth stating plainly: **graph traversal does not federate.** `impact` across
 services is impossible until cross-service edges exist, which is step 5. Step 4
@@ -229,6 +230,13 @@ before OpenAPI. Prove the model on the easy case before touching string-built
 URLs.
 
 ## Step 6, federated semantic search
+
+> **Status: implemented in grouped form.** `cartog rag search <query> --all`
+> and `cartog_search_all` with `semantic: true`. Every eligible project is
+> searched and the best 10 with a match are shown. Results stay grouped per
+> project, ordered by closest vector match (a heuristic). A project with another
+> embedding model, or none, is matched by keyword only. No re-ranker. The
+> merged, reranked ranking described below is not built.
 
 ### Blockers, all real
 
@@ -319,6 +327,11 @@ so they must never be scaled multiplicatively or blended as if they were
 probabilities.
 
 ## Step 7, shared read-only multi-project server
+
+> **Status: not built.** The routing part is delivered without a shared server:
+> the `project` argument lets any `cartog serve` answer from another registered
+> project's database, opened read-only per call. What remains open here is
+> sharing loaded models and memory across sessions.
 
 ### The measurement already exists, and it argues for this step
 
@@ -710,10 +723,9 @@ problem, not gaps in the plan:
   by a runtime-computed topic, all invisible. Step 5 raises coverage from zero;
   it does not reach the certainty an in-repo compiler-checked call graph has, and
   its edges must stay provenance-tagged so a consumer can weigh them differently.
-- **Federated semantic search requires fleet-wide embedding uniformity**, same
-  provider, same model, same dimension. That is an operational discipline, not a
-  feature, and it breaks the moment one repo is embedded on a different machine
-  with a different config.
+- **Semantic matching needs the same embedding model.** A project embedded with another model, or
+  not embedded, contributes keyword matches only.
+
 - **A shared server trades isolation for memory, permanently.** No amount of
   design removes the fact that one process serving N projects fails for all N.
   The read-only-by-construction design shrinks the blast radius to query paths;
@@ -736,8 +748,8 @@ problem, not gaps in the plan:
    output, so the cross-graph ranking question never had to be answered.
 4. **Step 5** (contract edges), the differentiating feature; scope to one
    protocol behind a flag. Independent of 4, 6, 7.
-5. **Step 6 / step 7**, only on evidence. Step 6 needs matching fingerprints
-   plus a benchmark; step 7 needs users who actually run many projects at once.
+5. ~~**Step 6**~~: **shipped** in grouped form.
+6. **Step 7**, only on evidence: users who actually run many projects at once.
 
 ## Entry conditions: what evidence unblocks each step
 
@@ -756,7 +768,7 @@ of how to decide *against* one.
 Every condition below is a fact about how people actually use the registry, and
 none of it is knowable from the code. What is missing is not analysis but
 observation: **routing has to be used in earnest before its failures mean
-anything.** Concretely, that means using `cartog_list_projects` + `--db` as the
+anything.** Concretely, that means using `cartog_list_projects` + `project` as the
 normal way to answer a cross-repo question for long enough to accumulate cases
 where it was awkward, and keeping the cases rather than the impression.
 
@@ -794,21 +806,17 @@ hardest to satisfy honestly. The failure mode is not "we built it and it was
 slow" but "we built it and it was confidently wrong", which is why the
 falsification test is about the join key existing rather than about demand.
 
-### Step 6, federated semantic search
+### Step 6, federated semantic search **built (grouped)**
 
-| | |
-|---|---|
-| **Entry condition** | Two things, both mechanical: the `embed-mismatch` marker is *absent* across the projects in question (matching provider/model/dimension, vectors in different spaces cannot be merged meaningfully), **and** rerank-the-union beats per-project search on `make bench-rag`. |
-| **Evidence to keep** | The marker distribution across a real fleet, then the benchmark delta. |
-| **Falsified if** | Fleets are heterogeneously embedded in practice, or the union does not beat the parts. The benchmark is the arbiter, not the argument. |
-| **Blocked on** | The marker survey, which needs no new code, `cartog projects list` already reports it. |
-
-The [cheap check that might delete this step](#the-cheap-check-that-might-delete-this-step)
-is the right first move here, and it is now runnable: backfill (step 3b) is what
-makes a *whole fleet's* markers visible without re-indexing each project, which
-is exactly the survey this step needs.
+Grouped output needs no merged ranking, so it shipped without the entry condition. A merged,
+reranked ranking still waits for a `make bench-rag` delta.
 
 ### Step 7, shared read-only multi-project server
+
+> **Status: not built.** The routing part is delivered without a shared server:
+> the `project` argument lets any `cartog serve` answer from another registered
+> project's database, opened read-only per call. What remains open here is
+> sharing loaded models and memory across sessions.
 
 | | |
 |---|---|

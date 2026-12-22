@@ -10,7 +10,7 @@ Exposes cartog's graph queries, indexing, and semantic search as MCP tools over 
 
 ### MCP tools
 
-16 tools are exposed by default via rmcp's `#[tool_router]` macro with auto-generated JSON Schema parameters (18 with `CartogServer::with_federated(true)`, which adds the two cross-project tools `cartog_list_projects` and `cartog_search_all`; see `ServerOptions::federated`). Each tool also carries `annotations` (a `title` and `readOnlyHint`: on the default surface, `true` for the 13 query tools, `false` for the two index tools and `cartog_update`; the two federated tools are read-only too), and the read tools declare an `outputSchema`:
+16 tools are exposed by default via rmcp's `#[tool_router]` macro with auto-generated JSON Schema parameters (18 with `CartogServer::with_federated(Federation::Names)` or `Federation::Full`, which add `cartog_list_projects` and `cartog_search_all`; `Full` also adds the `project` argument of the read tools and `semantic`; see `ServerOptions::federated`). Each tool also carries `annotations` (a `title` and `readOnlyHint`: on the default surface, `true` for the 13 query tools, `false` for the two index tools and `cartog_update`; the two federated tools are read-only too), and the read tools declare an `outputSchema`:
 
 | Tool | Description |
 |------|-------------|
@@ -30,6 +30,15 @@ Exposes cartog's graph queries, indexing, and semantic search as MCP tools over 
 | `cartog_rag_index` | Build embedding index for semantic search |
 | `cartog_rag_search` | Semantic search over code symbols |
 | `cartog_update` | Arm a deferred self-update |
+
+### Querying another project
+
+With cross-project access on, the 13 read-only index tools accept `project`: a path, name,
+`db_path` or id of a registered project. The server opens that database read-only for the call.
+File paths in the answer are relative to that project's root. The code lives in `src/project/`.
+
+Unknown tool arguments are rejected. `cartog_context`, `cartog_search`, `cartog_refs` and
+`cartog_search_all` carry `_meta["anthropic/alwaysLoad"]`.
 
 ### Path validation
 
@@ -59,7 +68,7 @@ Read tools return both a text block (the original JSON shape, including bare arr
 | Export | Description |
 |--------|-------------|
 | `run_server(db_path, watch, rag, rag_config, opts)` | Start the MCP server over stdio (async). `rag_config: EmbeddingProviderConfig` threads through to all RAG operations; `opts: ServerOptions` configures PID-lock tracking, federation, and the plugin pin. |
-| `ServerOptions` | `pid_lock_dir` + `pid_lock_slot` for single-writer election (both set together, or neither for untracked mode); `federated` to expose the two cross-project tools; `plugin_pin: Option<PluginPin>` to surface a drift sentence when the binary is behind the plugin's pinned version. |
+| `ServerOptions` | `pid_lock_dir` + `pid_lock_slot` for single-writer election (both set together, or neither for untracked mode); `federated` to expose cross-project access; `worktree_seed` to copy the main checkout's index into a new linked worktree; `plugin_pin: Option<PluginPin>` to surface a drift sentence when the binary is behind the plugin's pinned version. |
 | `SINGLE_WRITER_ENV` | Name of the env var (`CARTOG_SINGLE_WRITER`) that disables single-writer election when set to `0`. |
 | `PluginPin` | `{ version, behind, update_command }` describing the Claude Code plugin's pinned version, whether the running binary is behind it, and the command to bring it in line (`/cartog-install` or `cargo install cartog --force`). |
 | `parse_plugin_pin(manifest: &str) -> Option<String>` | Extracts a bare `MAJOR.MINOR.PATCH` version from a plugin manifest's `"version"` field, in `plugin_pin.rs`. |

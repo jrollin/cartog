@@ -44,8 +44,11 @@ This ID is **invariant to line movements** within a file, renaming or moving lin
 | `Visibility` | Public, Private, Protected |
 | `FileInfo` | Indexed file metadata (path, hash, language, symbol count) |
 | `ChangesResult` | Result of a git-changes query |
+| `is_git_root` / `linked_worktree_main` | Detect a git root, and the main checkout of a linked worktree |
 | `symbol_id()` | Build a stable symbol ID from components |
 | `detect_language()` | Map file extension to language name (`None` for unrecognized extensions) |
+| `printable()` | Replace control characters in repository-authored strings before plain-text output |
+| `without_verbatim_prefix()` | A path string without the Windows `\\?\` prefix, for external programs |
 | `is_git_root()` | Whether a directory is a git repository root (`.git` file, or `.git` directory holding `HEAD`) |
 
 ## Crate dependencies

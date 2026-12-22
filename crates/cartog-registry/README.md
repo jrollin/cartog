@@ -51,6 +51,7 @@ record_project(&facts)     record a project after an index pass commits
 list_projects(schema_ver)  every registered project, with staleness markers
 forget_project_at(..)      drop one row; never touches the project's index
 prune_projects_at(..)      drop rows whose database file is gone
+projects_under(&l, dir)    folders of the indexed projects under a folder with no index
 ```
 
   It stores paths, counts, languages, a description and the embedding

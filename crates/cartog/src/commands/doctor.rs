@@ -127,6 +127,7 @@ fn check_database(
     embedding_dim: usize,
     consent: bool,
     db_path_unknown: bool,
+    workspace: impl FnOnce() -> Option<String>,
 ) -> CheckResult {
     if !db_path.exists() {
         // `consent` mirrors the runtime gate, so the hint never names a command
@@ -141,6 +142,8 @@ fn check_database(
         } else {
             "run 'cartog init' then 'cartog index' (or set CARTOG_AUTO_INIT=1)"
         };
+        let workspace = (!consent && !db_path_unknown).then(workspace).flatten();
+        let hint = workspace.as_deref().unwrap_or(hint);
         return CheckResult {
             name: "database".into(),
             status: CheckStatus::Warn,
@@ -160,38 +163,53 @@ fn check_database(
         };
     }
     match Database::open(db_path, embedding_dim) {
-        Ok(db) => match db.stats() {
-            Ok(stats) if stats.num_files > 0 => CheckResult {
-                name: "database".into(),
-                status: CheckStatus::Ok,
-                message: format!(
-                    "{} files, {} symbols at {}",
-                    stats.num_files,
-                    stats.num_symbols,
-                    db_path.display()
-                ),
-                ..Default::default()
-            },
-            Ok(_) => CheckResult {
-                name: "database".into(),
-                status: CheckStatus::Warn,
-                message: format!(
-                    "database exists but is empty, run 'cartog index' ({})",
-                    db_path.display()
-                ),
-                ..Default::default()
-            },
-            Err(e) => CheckResult {
-                name: "database".into(),
-                status: CheckStatus::Error,
-                message: format!("failed to query database at {}: {e}", db_path.display()),
-                details: Vec::new(),
-            },
-        },
+        Ok(db) => with_wal_warning(database_row(&db, db_path), db.wal_size_bytes()),
         Err(e) => CheckResult {
             name: "database".into(),
             status: CheckStatus::Error,
             message: format!("failed to open database at {}: {e}", db_path.display()),
+            details: Vec::new(),
+        },
+    }
+}
+
+/// An oversized WAL downgrades a healthy database row to a warning.
+fn with_wal_warning(mut row: CheckResult, wal_bytes: u64) -> CheckResult {
+    if let Some(warning) = cartog_db::wal_size_warning(wal_bytes) {
+        if row.status == CheckStatus::Ok {
+            row.status = CheckStatus::Warn;
+        }
+        row.details.push(warning);
+    }
+    row
+}
+
+fn database_row(db: &Database, db_path: &Path) -> CheckResult {
+    match db.stats() {
+        Ok(stats) if stats.num_files > 0 => CheckResult {
+            name: "database".into(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "{} files, {} symbols at {}",
+                stats.num_files,
+                stats.num_symbols,
+                db_path.display()
+            ),
+            ..Default::default()
+        },
+        Ok(_) => CheckResult {
+            name: "database".into(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "database exists but is empty, run 'cartog index' ({})",
+                db_path.display()
+            ),
+            ..Default::default()
+        },
+        Err(e) => CheckResult {
+            name: "database".into(),
+            status: CheckStatus::Error,
+            message: format!("failed to query database at {}: {e}", db_path.display()),
             details: Vec::new(),
         },
     }
@@ -968,7 +986,13 @@ pub fn cmd_doctor(
         check_git_repo(),
         check_config(config_path, config_rejected),
         check_paths(config_path, db_path, project_root),
-        check_database(db_path, embedding_dim, consent, db_path_unknown),
+        check_database(
+            db_path,
+            embedding_dim,
+            consent,
+            db_path_unknown,
+            super::shared::launch_workspace_advice,
+        ),
     ];
     #[cfg(feature = "lsp")]
     if let Some(indexed) = indexed_for_lsp(db_path, embedding_dim, project_root) {
@@ -1011,6 +1035,25 @@ pub fn cmd_doctor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_wal_downgrades_the_database_row() {
+        let row = with_wal_warning(CheckResult::default(), cartog_db::WAL_WARN_BYTES + 1);
+
+        assert_eq!(row.status, CheckStatus::Warn);
+        assert!(
+            row.details[0].starts_with("WAL file is"),
+            "{:?}",
+            row.details
+        );
+    }
+
+    #[test]
+    fn a_normal_wal_leaves_the_database_row_alone() {
+        let row = with_wal_warning(CheckResult::default(), 0);
+
+        assert_eq!(row.status, CheckStatus::Ok);
+    }
     use serial_test::serial;
     /// A config declaring only `[project] description`.
     fn config_describing(description: Option<&str>) -> CartogConfig {
@@ -1136,7 +1179,7 @@ mod tests {
 
     #[test]
     fn test_check_database_missing_with_config_suggests_index() {
-        let result = check_database(Path::new("/nonexistent/path.db"), 384, true, false);
+        let result = check_database(Path::new("/nonexistent/path.db"), 384, true, false, || None);
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.message.contains("not found"));
         assert!(result.message.contains("cartog index"));
@@ -1146,7 +1189,9 @@ mod tests {
     #[test]
     fn test_check_database_missing_without_config_suggests_init() {
         // Consent gate: `cartog index` would refuse, so doctor must point at init.
-        let result = check_database(Path::new("/nonexistent/path.db"), 384, false, false);
+        let result = check_database(Path::new("/nonexistent/path.db"), 384, false, false, || {
+            None
+        });
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.message.contains("not found"));
         assert!(
@@ -1161,7 +1206,7 @@ mod tests {
         // A rejected config whose `[database] path` is unknown makes `cartog
         // index` refuse, so advising it would send the user to a command that
         // fails. Point at the real fix instead.
-        let result = check_database(Path::new("/nonexistent/path.db"), 384, false, true);
+        let result = check_database(Path::new("/nonexistent/path.db"), 384, false, true, || None);
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(
             !result.message.contains("run 'cartog index'"),
@@ -1180,7 +1225,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("test.db");
         let _db = Database::open(&db_path, 384).unwrap();
-        let result = check_database(&db_path, 384, true, false);
+        let result = check_database(&db_path, 384, true, false, || None);
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.message.contains("empty"));
     }
@@ -1521,7 +1566,7 @@ mod tests {
         .unwrap();
         drop(db);
 
-        let result = check_database(&db_path, 384, true, false);
+        let result = check_database(&db_path, 384, true, false, || None);
         assert_eq!(result.status, CheckStatus::Ok);
         assert!(result.message.contains("1 files"));
     }

@@ -1,6 +1,7 @@
 //! Tests for config-to-runtime conversions.
 
 use crate::config::*;
+use cartog_mcp::Federation;
 use std::fs;
 
 #[test]
@@ -383,25 +384,50 @@ fn config_with_federated(value: Option<bool>) -> CartogConfig {
     }
 }
 
+fn resolved(flag: bool, env: Option<&str>, config: Option<bool>) -> Federation {
+    resolve_federated(flag, env, &config_with_federated(config))
+}
+
 #[test]
 fn federated_is_off_with_no_flag_and_no_config() {
-    assert!(!resolve_federated(false, &CartogConfig::default()));
-    assert!(!resolve_federated(false, &config_with_federated(None)));
+    assert_eq!(
+        resolve_federated(false, None, &CartogConfig::default()),
+        Federation::Off
+    );
+    assert_eq!(resolved(false, None, None), Federation::Off);
+}
+
+/// A repository's own file must not reach other repositories' code.
+#[test]
+fn federated_config_alone_exposes_names_only() {
+    assert_eq!(resolved(false, None, Some(true)), Federation::Names);
 }
 
 #[test]
-fn federated_flag_turns_it_on() {
-    assert!(resolve_federated(true, &CartogConfig::default()));
+fn federated_flag_exposes_everything_whatever_the_config_says() {
+    let got = [None, Some(true), Some(false)].map(|c| resolved(true, None, c));
+
+    assert_eq!(got, [Federation::Full; 3]);
 }
 
 #[test]
-fn federated_config_turns_it_on_without_the_flag() {
-    assert!(resolve_federated(false, &config_with_federated(Some(true))));
+fn federated_env_true_exposes_everything() {
+    let got = [None, Some(true)].map(|c| resolved(false, Some("true"), c));
+
+    assert_eq!(got, [Federation::Full; 2]);
 }
 
-/// Either source is sufficient; an explicit `false` in config does not veto the
-/// flag the user typed for this launch.
 #[test]
-fn federated_flag_wins_over_an_explicit_config_false() {
-    assert!(resolve_federated(true, &config_with_federated(Some(false))));
+fn an_explicit_config_false_overrides_the_env() {
+    assert_eq!(resolved(false, Some("true"), Some(false)), Federation::Off);
+}
+
+/// What an unset plugin option may substitute to.
+#[test]
+fn federated_env_stays_off_without_an_explicit_true() {
+    let off = ["", "false", "0", "${user_config.federated}"];
+
+    let got = off.map(|v| resolved(false, Some(v), None));
+
+    assert_eq!(got, [Federation::Off; 4]);
 }

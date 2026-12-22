@@ -254,6 +254,9 @@ pub struct IndexResult {
     /// `cartog serve` peer (set by `cmd_index` only, never on the MCP path).
     #[serde(skip_serializing_if = "is_false")]
     pub lsp_deferred_to_peer: bool,
+    /// The database this index was seeded from (linked worktree, set by `cmd_index` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seeded_from: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -794,8 +797,8 @@ mod walk;
 
 pub(crate) use content::extract_symbol_content_redacted;
 pub use exclude::ExcludeGlobs;
-pub use git::git_recently_changed_files;
 pub(crate) use git::{git_changed_files, git_head_commit};
+pub use git::{git_recently_changed_files, git_recently_changed_files_foreign};
 pub(crate) use merkle::{compute_merkle_hashes, merkle_diff};
 pub use redact::RedactionConfig;
 pub use walk::WalkFilter;

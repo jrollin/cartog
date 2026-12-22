@@ -42,6 +42,7 @@ mod describe;
 mod fingerprint;
 mod maintain;
 mod model;
+mod nearby;
 mod open;
 mod path;
 mod read;
@@ -57,9 +58,10 @@ pub use model::{
     format_timestamp, infer_root_from_db_path, Declared, DeclaredUpdate, Description,
     DescriptionSource, Listing, Markers, ProjectFacts, ProjectRow,
 };
+pub use nearby::{name_some, projects_under};
 pub use path::{registry_path, REGISTRY_ENV};
 pub use read::{list_projects, list_projects_at};
 pub use schema_guard::{refuse_schema_upgrade, schema_upgrade_blocker, schema_upgrade_refusal};
 pub use slot::{detect_live_serve_peer, slot_for_db};
 pub use state_dir::{default_state_dir, default_state_file};
-pub use write::record_project;
+pub use write::{record_project, record_project_at};

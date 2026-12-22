@@ -171,6 +171,13 @@ pub enum Command {
         /// 1..=64. Overrides CARTOG_JOBS and [index] jobs.
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
+
+        /// Also embed symbols that lack an embedding (like `rag index`, without a second graph pass)
+        ///
+        /// With --force every file is re-inserted, which drops its embeddings,
+        /// so all symbols are embedded again.
+        #[arg(long)]
+        rag: bool,
     },
 
     /// Show symbols and structure of a file
@@ -323,7 +330,7 @@ pub enum Command {
         /// Maximum results to return (capped at 100)
         ///
         /// With `--all` this applies **per project**, so the output holds at
-        /// most `limit x max-projects` symbols.
+        /// most `limit x queried projects` symbols.
         #[arg(long, default_value = "30")]
         limit: u32,
 
@@ -343,7 +350,8 @@ pub enum Command {
         #[arg(long, requires = "all")]
         lang: Option<String>,
 
-        /// With --all: how many projects to query (default 10)
+        /// With --all: cap on projects queried, largest first (default: every
+        /// eligible project; minimum 1)
         #[arg(long, requires = "all")]
         max_projects: Option<usize>,
     },
@@ -537,12 +545,14 @@ pub enum Command {
         #[arg(long)]
         rag: bool,
 
-        /// Expose the cross-project tools (`cartog_list_projects`, `cartog_search_all`)
+        /// Expose cross-project access: `cartog_list_projects`, `cartog_search_all`
+        /// and the `project` argument of the read tools
         ///
-        /// Off by default: they surface the paths and README text of this
-        /// machine's other indexed projects into the session. `[mcp] federated
-        /// = true` in `.cartog.toml` enables them for a project; either source
-        /// turns them on.
+        /// Off by default: they surface the code, paths and README text of this
+        /// machine's other indexed projects into the session.
+        /// `CARTOG_MCP_FEDERATED=1` (the Claude Code plugin option) does the
+        /// same. `[mcp] federated = true` in `.cartog.toml` only lists projects
+        /// and searches symbol names.
         #[arg(long)]
         federated: bool,
     },
@@ -645,9 +655,32 @@ pub enum RagCommand {
         #[arg(long)]
         kind: Option<SymbolKindFilter>,
 
-        /// Maximum results to return
-        #[arg(long, default_value = "10")]
-        limit: u32,
+        /// Maximum results to return [default: 10]
+        ///
+        /// With `--all` this applies **per project** and defaults to 3; only
+        /// the best 10 projects are shown.
+        #[arg(long)]
+        limit: Option<u32>,
+
+        /// Search every other registered project, grouped per project
+        ///
+        /// Ranked within each project; the project order is a heuristic. Each
+        /// project's database is opened read-only; nothing is ever written.
+        #[arg(long)]
+        all: bool,
+
+        /// With --all: only projects whose root is inside this directory
+        #[arg(long, requires = "all")]
+        under: Option<String>,
+
+        /// With --all: only projects that indexed this language (e.g. typescript)
+        #[arg(long, requires = "all")]
+        lang: Option<String>,
+
+        /// With --all: cap on projects queried, largest first (default: every
+        /// eligible project; minimum 1)
+        #[arg(long, requires = "all")]
+        max_projects: Option<usize>,
     },
 }
 

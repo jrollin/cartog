@@ -8,6 +8,7 @@
 
 use super::{test_provider, RegistryEnv};
 use crate::*;
+use rmcp::handler::server::wrapper::Parameters;
 
 fn degraded_server() -> CartogServer {
     CartogServer::new_degraded_for_tests(
@@ -63,7 +64,10 @@ fn non_degraded_primary_does_not_refuse() {
 #[tokio::test]
 async fn degraded_stats_reports_degraded_state() {
     let server = degraded_server();
-    let result = server.cartog_stats().await.expect("stats succeeds");
+    let result = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
     let text = result
         .content
         .first()
@@ -94,7 +98,10 @@ async fn degraded_stats_reports_degraded_state() {
 #[tokio::test]
 async fn no_degraded_message_claims_the_config_is_absent() {
     let server = degraded_server();
-    let stats = server.cartog_stats().await.expect("stats succeeds");
+    let stats = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
     let banner = stats
         .content
         .first()
@@ -217,7 +224,7 @@ async fn degraded_server_still_lists_projects() {
 
     let server = degraded_server();
     let result = server
-        .cartog_list_projects()
+        .cartog_list_projects(Parameters(NoParams {}))
         .await
         .expect("a degraded server must still answer list_projects, not refuse");
 

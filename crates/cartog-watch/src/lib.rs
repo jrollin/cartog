@@ -113,6 +113,8 @@ pub struct WatchConfig {
     /// credential validation `main` applies, which is exactly how the two answers
     /// drifted apart.
     pub config_usable: Option<ConfigUsable>,
+    /// Copy the main checkout's index before creating the database (linked worktree).
+    pub seed: Option<cartog_db::WorktreeSeed>,
 }
 
 impl WatchConfig {
@@ -146,6 +148,7 @@ impl WatchConfig {
             allow_create: true,
             config_unparseable: false,
             config_usable: None,
+            seed: None,
         }
     }
 }
@@ -436,6 +439,10 @@ fn watch_loop(
             cartog_db::CURRENT_SCHEMA_VERSION,
         )
         .map_err(anyhow::Error::msg)?;
+        // Covers a degraded start whose consent arrived after launch.
+        if let Some(seed) = &config.seed {
+            seed.apply(std::path::Path::new(db_path), root);
+        }
         Database::open(db_path, config.rag_config.resolved_dimension())
             .context("failed to open database for watcher")?
     };
@@ -2081,5 +2088,38 @@ mod tests {
             indexed,
             "watcher must build the index once consent (an existing DB) appears"
         );
+    }
+
+    #[test]
+    fn watcher_seeds_the_database_it_creates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.py"), "def f():\n    return 1\n").unwrap();
+        let source = tmp.path().join("main.sqlite");
+        let main = Database::open(&source, cartog_db::DEFAULT_EMBEDDING_DIM).unwrap();
+        main.upsert_file(&cartog_core::FileInfo {
+            path: "a.py".into(),
+            last_modified: 0.0,
+            hash: "stale".into(),
+            language: "python".into(),
+            num_symbols: 0,
+        })
+        .unwrap();
+        main.set_metadata("origin", "main").unwrap();
+        drop(main);
+        let db_path = root.join(".cartog").join("db.sqlite");
+
+        let mut config = WatchConfig::new(root.clone());
+        config.seed = Some(cartog_db::WorktreeSeed {
+            source,
+            root: root.clone(),
+            redact: false,
+        });
+        let shutdown = AtomicBool::new(true);
+        watch_loop(config, &root, &db_path.to_string_lossy(), &shutdown).unwrap();
+
+        let db = Database::open_existing_rw(&db_path).unwrap();
+        assert_eq!(db.get_metadata("origin").unwrap().as_deref(), Some("main"));
     }
 }

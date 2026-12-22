@@ -60,6 +60,22 @@ fn is_gated_write_command(cmd: &Command) -> bool {
     indexes_with_config(cmd) && !matches!(cmd, Command::Serve { .. })
 }
 
+/// The directory a command is about to index, when it may seed a new database.
+fn seed_index_root(cmd: &Command) -> Option<&Path> {
+    match cmd {
+        Command::Index {
+            path, force: false, ..
+        }
+        | Command::Rag(RagCommand::Index {
+            path, force: false, ..
+        })
+        | Command::Watch { path, .. } => Some(Path::new(path)),
+        // Without `--watch` nothing indexes next: the copy would answer as this worktree.
+        Command::Serve { watch: true, .. } => Some(Path::new(".")),
+        _ => None,
+    }
+}
+
 /// Long-lived commands (`serve`, `watch`) skip the auto-check — they run
 /// for hours and the user never sees a hint printed at the *start* anyway.
 fn classify_command(cmd: &Command) -> CommandKind {
@@ -183,6 +199,9 @@ fn main() -> Result<()> {
     let db_path_unknown = creation.is_db_path_unknown();
     let allow_create = creation.is_allowed();
     if !allow_create && !db_path_unknown && is_gated_write_command(&cli.command) {
+        if let Some(advice) = commands::launch_workspace_advice() {
+            anyhow::bail!("refusing to create an index: {advice}.");
+        }
         anyhow::bail!(
             "no .cartog.toml in this project and no existing index — refusing to \
              create one. Run `cartog init` to opt in (then `cartog index .`), or set \
@@ -222,6 +241,16 @@ fn main() -> Result<()> {
         .map(|r| r.to_search_tuning())
         .unwrap_or_default();
     let lsp_overrides = config::to_lsp_overrides(&cartog_config);
+
+    // Linked worktree: copy the main checkout's index instead of building from nothing.
+    // Resolved even without consent: a degraded `serve` may get it later.
+    let worktree_seed = std::env::current_dir().ok().and_then(|cwd| {
+        config::resolve_worktree_seed(&cwd, &db_path, cli.db.is_some(), &cartog_config)
+    });
+    let seeded_from = match (&worktree_seed, seed_index_root(&cli.command)) {
+        (Some(seed), Some(root)) if allow_create => seed.apply(&db_path, root),
+        _ => None,
+    };
 
     let is_serve = matches!(cli.command, Command::Serve { .. });
     let is_watch = matches!(cli.command, Command::Watch { .. });
@@ -266,6 +295,9 @@ fn main() -> Result<()> {
     // Field-stripping only applies to JSON output (a no-op for human text).
     let compact = cli.json && cli.compact;
 
+    // The Claude Code plugin's channel for the federated opt-in.
+    let federated_env = std::env::var("CARTOG_MCP_FEDERATED").ok();
+
     // Classify before the match consumes cli.command.
     let command_kind = classify_command(&cli.command);
 
@@ -275,6 +307,7 @@ fn main() -> Result<()> {
             force,
             no_lsp,
             jobs,
+            rag,
         } => {
             // --jobs wins over CARTOG_JOBS / [index] jobs (already in walk_filter).
             let filter = match jobs {
@@ -295,6 +328,8 @@ fn main() -> Result<()> {
                 &lsp_overrides,
                 &filter,
                 project_source,
+                seeded_from.as_deref(),
+                rag.then_some(&provider_config),
             )
         }
         Command::Outline { file } => commands::cmd_outline(
@@ -388,6 +423,7 @@ fn main() -> Result<()> {
             config_rejected,
             &db_path,
             cli.json,
+            federated_env.as_deref(),
         ),
         Command::Doctor => commands::cmd_doctor(
             &cartog_config,
@@ -524,8 +560,13 @@ fn main() -> Result<()> {
                 config_usable: Some(std::sync::Arc::new(|path: &Path| {
                     config::read_config(path).is_some()
                 })),
-                federated: config::resolve_federated(federated, &cartog_config),
+                federated: config::resolve_federated(
+                    federated,
+                    federated_env.as_deref(),
+                    &cartog_config,
+                ),
                 plugin_pin: commands::plugin_pin_for_serve(),
+                worktree_seed,
             };
             let result = runtime.block_on(mcp::run_server(
                 &db_path,
@@ -553,11 +594,39 @@ fn main() -> Result<()> {
                 &walk_filter,
                 project_source,
             ),
-            RagCommand::Search { query, kind, limit } => commands::cmd_rag_search(
+            RagCommand::Search {
+                query,
+                kind,
+                limit,
+                all: true,
+                under,
+                lang,
+                max_projects,
+            } => commands::cmd_rag_search_all(
                 &db_path,
                 &query,
                 kind,
                 limit,
+                &commands::FanoutFilter {
+                    under: under.map(Into::into),
+                    lang,
+                    max_projects,
+                },
+                &provider_config,
+                &search_tuning,
+                commands::OutputOpts {
+                    json: cli.json,
+                    compact,
+                    token_budget,
+                },
+            ),
+            RagCommand::Search {
+                query, kind, limit, ..
+            } => commands::cmd_rag_search(
+                &db_path,
+                &query,
+                kind,
+                limit.unwrap_or(10),
                 cli.json,
                 compact,
                 token_budget,

@@ -79,14 +79,15 @@ pub struct ServerOptions {
     pub config_usable: Option<watch::ConfigUsable>,
     /// Expose the two cross-project tools (`cartog_list_projects`,
     /// `cartog_search_all`). Off by default: they surface other repositories'
-    /// paths and README text into this session. Set from `--federated` or
-    /// `[mcp] federated = true`.
-    pub federated: bool,
+    /// paths and README text into this session. See [`crate::Federation`].
+    pub federated: crate::Federation,
     /// The Claude Code plugin's pinned version, resolved by the binary from the
     /// manifest the plugin's `mcpServers.env` points at. `None` outside the
     /// plugin. Read by `cartog_update` (arms `--to` the pin) and surfaced as a
     /// drift sentence in `get_info` / `cartog_stats` when the binary is behind.
     pub plugin_pin: Option<crate::PluginPin>,
+    /// Seeds a linked worktree's index when the watcher creates it.
+    pub worktree_seed: Option<cartog_db::WorktreeSeed>,
 }
 
 /// Outcome of trying to claim the `serve` lock at MCP startup.
@@ -271,6 +272,7 @@ pub async fn run_server(
         config.allow_create = allow_create;
         config.config_unparseable = opts.config_unparseable;
         config.config_usable = opts.config_usable.clone();
+        config.seed = opts.worktree_seed.clone();
         // Claim the watcher's PID slot so a separately-running `cartog watch`
         // from a terminal correctly refuses to start against the same DB.
         config.pid_lock_dir = opts.pid_lock_dir.clone();
@@ -319,7 +321,11 @@ pub async fn run_server(
                     CartogServer::new_read_only(&db_path, rag_config, redact, lsp_overrides, filter)
                 }
             };
-            server.map(|s| s.with_federated(federated).with_plugin_pin(plugin_pin))
+            server.map(|s| {
+                s.with_federated(federated)
+                    .with_plugin_pin(plugin_pin)
+                    .detect_workspace()
+            })
         })
         .await
         .map_err(|e| anyhow::anyhow!("server construction task panicked: {e}"))??

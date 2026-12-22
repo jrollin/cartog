@@ -51,3 +51,39 @@ fn checkpoint_truncate_skips_quickly_when_a_reader_blocks_it_despite_a_long_lock
          wait; took {elapsed:?}"
     );
 }
+
+#[test]
+fn wal_size_is_zero_without_a_wal_file() {
+    let db = Database::open_memory().unwrap();
+
+    assert_eq!(db.wal_size_bytes(), 0);
+}
+
+#[test]
+fn wal_size_reports_the_wal_file_length() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(tmp.path().join("wal.db"), DEFAULT_EMBEDDING_DIM).unwrap();
+    db.set_metadata("k", "v").unwrap();
+
+    let len = std::fs::metadata(tmp.path().join("wal.db-wal"))
+        .unwrap()
+        .len();
+
+    assert!(len > 0, "precondition: the write filled the WAL");
+    assert_eq!(db.wal_size_bytes(), len);
+}
+
+#[test]
+fn wal_at_the_threshold_does_not_warn() {
+    assert_eq!(wal_size_warning(WAL_WARN_BYTES), None);
+}
+
+#[test]
+fn wal_above_the_threshold_warns_with_size_and_fix() {
+    let warning = wal_size_warning(300 * 1024 * 1024).expect("over threshold");
+
+    assert!(
+        warning.contains("300 MiB") && warning.contains("cartog serve"),
+        "{warning}"
+    );
+}

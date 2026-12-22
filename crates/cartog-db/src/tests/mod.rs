@@ -15,5 +15,6 @@ mod normalize;
 mod rag;
 mod resolution;
 mod resolution_state;
+mod seed;
 mod traversal;
 mod wal;

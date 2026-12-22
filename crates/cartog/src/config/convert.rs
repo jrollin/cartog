@@ -1,6 +1,7 @@
 //! Conversions from the parsed config into cartog-rag/indexer runtime types.
 
 use super::*;
+use cartog_mcp::Federation;
 
 /// Resolve whether the watcher should auto-embed, as an explicit override.
 ///
@@ -29,14 +30,31 @@ pub(crate) fn resolve_auto_embed_with(
     cfg.or_else(|| cli_rag.then_some(true))
 }
 
-/// Whether `cartog serve` exposes the cross-project MCP tools.
+/// What `cartog serve` exposes of the machine's other projects.
 ///
-/// Either source turns them on: the `--federated` flag or `[mcp] federated =
-/// true`. No env var — this is a per-project privacy decision, not a
-/// per-machine knob.
+/// The `--federated` flag or a true `env` (`CARTOG_MCP_FEDERATED`, the Claude
+/// Code plugin's channel) come from the user: full access. `[mcp] federated =
+/// true` comes from the repository: names only. An explicit `false` there
+/// overrides the variable, not the flag.
 #[must_use]
-pub fn resolve_federated(cli_federated: bool, config: &CartogConfig) -> bool {
-    cli_federated || config.mcp.as_ref().is_some_and(McpConfig::federated)
+pub fn resolve_federated(
+    cli_federated: bool,
+    env: Option<&str>,
+    config: &CartogConfig,
+) -> Federation {
+    let in_config = config.mcp.as_ref().and_then(|m| m.federated);
+    if cli_federated || (federated_from_env(env) && in_config != Some(false)) {
+        Federation::Full
+    } else if in_config == Some(true) {
+        Federation::Names
+    } else {
+        Federation::Off
+    }
+}
+
+/// Whether the `CARTOG_MCP_FEDERATED` value opts in.
+pub(crate) fn federated_from_env(env: Option<&str>) -> bool {
+    env.and_then(parse_bool_flag) == Some(true)
 }
 
 /// Parse a permissive boolean env value; `None` if unrecognized.

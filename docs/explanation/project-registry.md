@@ -342,7 +342,7 @@ only data available for a project the current binary cannot open.
 
 ## Step 2, `cartog_list_projects`
 
-One read-only MCP tool, exposed from the **existing per-project server**, but **opt-in**: hidden unless the project sets `[mcp] federated = true` (or `serve --federated`), because it surfaces other repositories' paths and README text into the session. No
+One read-only MCP tool, exposed from the **existing per-project server**, but **opt-in**: hidden unless cross-project access is on (plugin option, `serve --federated` or `[mcp] federated = true`), because it surfaces other repositories' paths and README text into the session. The config key grants names only: reading another repository's code takes the plugin option or the flag. No
 change to the serve topology, but note this is not free: it requires P1, since
 `cartog-mcp` cannot reach the bin crate's `state` module where the state-dir
 and slot helpers live today.
@@ -1415,8 +1415,8 @@ than silently combined.
 | Not doing | Why |
 |---|---|
 | Merging graphs into one global DB | A deliberate choice, **not a prohibition**, see [Why metadata-only rather than a merged graph](#why-metadata-only-rather-than-a-merged-graph). Metadata-only keeps every query reading live per-repo data and avoids a second staleness surface, and preserves per-repo `.cartog/` deletability, gitignore, and per-project S3 sync. |
-| Federated `rag_search` | `hybrid_search` binds to one `Database`. RRF ranks and in-degree centrality are per-graph, and the embedding fingerprint (`embedding_provider`/`embedding_model`/`embedding_dimension` in `metadata`) is per-DB, two projects embedded differently hold vectors in different spaces, so merging their scores is meaningless. Needs a cross-DB normalization proven against the RAG relevancy benchmark. |
-| Federated exact-symbol `search` | Tractable (names match or they don't, no score merging). Was out of scope for phase 1; **now implemented** as step 4 (`cartog search --all` / `cartog_search_all`), fan-out to each project's DB, grouped per project, no merged ranking and no merged database. See [cross-project queries](cross-project-queries.md#step-4--federated-exact-symbol-search). |
+| Merged ranking for federated `rag_search` | RRF ranks and in-degree centrality are per-graph, and the embedding fingerprint is per-DB. Grouped-per-project semantic search is implemented ([step 6](cross-project-queries.md#step-6-federated-semantic-search)); one merged ranking is not. |
+| Federated exact-symbol `search` | Tractable (names match or they don't, no score merging). Was out of scope for phase 1; **now implemented** as step 4 (`cartog search --all` / `cartog_search_all`), fan-out to each project's DB, grouped per project, no merged ranking and no merged database. See [cross-project queries](cross-project-queries.md#step-4-federated-exact-symbol-search). |
 | Cross-service edges (endpoint → handler) | The prize for microservices, and a separate feature: needs a contract layer (OpenAPI/protobuf) as the join key. A per-repo graph sees only a URL string on one side and a route handler on the other. |
 | Shared multi-project MCP server | Its only real benefit is sharing loaded models across projects. Gated on measuring N × idle RSS, since it trades away crash isolation, per-DB election, and LSP isolation. Steps 1-3 do not need it. |
 | Mutating another project's index | A registry entry grants discovery, not write access. |
@@ -1508,7 +1508,7 @@ occurrence rather than the first.
    majority. This is a useful diagnostic on its own (a project silently embedded
    with the wrong provider gets no vector recall), and it is the gate on
    federated semantic search, see
-   [cross-project-queries.md](cross-project-queries.md#step-6--federated-semantic-search).
+   [cross-project-queries.md](cross-project-queries.md#step-6-federated-semantic-search).
    Add `embed_provider`, `embed_model`, `embed_dim` to the schema.
 3. ~~Should `last_seen` be written by read commands?~~ **Resolved: no.** The
    recency signal is not worth a write on every query, and `prune` already has a

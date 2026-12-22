@@ -108,18 +108,24 @@ changes how the repo is indexed or queried.
 
 ```toml
 [mcp]
-federated = true   # expose cartog_list_projects + cartog_search_all (default: false)
+federated = true   # list and search other projects by symbol name (default: false)
 ```
 
 | Key | Default | Notes |
 |-----|---------|-------|
-| `federated` | `false` | Expose the two cross-project MCP tools. They surface the paths and descriptions of this machine's *other* indexed projects into the agent session, so a project opts in. |
+| `federated` | `false` | `true` exposes `cartog_list_projects` and `cartog_search_all` by symbol name. It gives no access to other projects' code. `false`, written explicitly, also overrides `CARTOG_MCP_FEDERATED`. |
 
-`cartog serve --federated` turns them on for one launch; either source is
-sufficient, and an explicit `false` here does not veto the flag. There is no
-environment variable: this is a per-project privacy decision, not a per-machine
-knob. The CLI's `cartog search --all` is unaffected, it is explicit per
-invocation. An unknown key inside `[mcp]` is salvaged like any other section.
+Access to other projects' code (the `project` argument and `semantic: true`) comes from you, never
+from a repository's file:
+
+- `cartog serve --federated`
+- the Claude Code plugin's `federated` option
+- `CARTOG_MCP_FEDERATED` set to a true value, which the plugin option sets
+
+A `.cartog.toml` also consents to indexing (see below). In a folder that holds several
+repositories, use the plugin option or the flag instead, or cartog will index the whole folder.
+The CLI's `cartog search --all` is unaffected, it is explicit per invocation.
+An unknown key inside `[mcp]` is salvaged like any other section.
 See [mcp-tools.md](mcp-tools.md#enabling-the-cross-project-tools).
 
 ## Index-creation consent gate
@@ -170,6 +176,27 @@ typed is consent in itself, so it is allowed to create the index it fetches.
 Installation and editor wiring (`cartog install` / `cartog ide`, the plugin's
 MCP entry) are independent of this gate, they only touch the binary and MCP
 config files, never the index.
+
+### Linked git worktrees
+
+A new index in a linked worktree (`git worktree add`) is copied from the main checkout's index, then
+updated. This does not change consent: the worktree still needs its own `.cartog.toml` (a committed
+one counts) or `CARTOG_AUTO_INIT`.
+
+The copy happens when all of these hold:
+
+| Condition | Detail |
+|-----------|--------|
+| Command | `index` or `rag index` without `--force`, `watch`, or `serve --watch` |
+| Target | The worktree's default `.cartog/db.sqlite`, not yet created. No `--db`, `CARTOG_DB` or `[database] path` |
+| Source | The main checkout has an index at the current schema version that shares at least one file |
+| Redaction | With redaction on, the source was built with redaction |
+
+`serve` without `--watch` does not copy. Edges are resolved again on the first pass that finds a
+changed file. The first `index` also runs its LSP pass when no file changed. cartog prints `note: seeded from <path>` on stderr, `cartog index --json` reports
+`seeded_from`, and MCP answers, `cartog_stats` and CLI reads (on stderr) warn until
+the first pass ends. If the copy fails,
+cartog logs a warning and indexes from scratch.
 
 ## Embedding provider configuration
 
@@ -515,6 +542,7 @@ Runtime overrides (per-machine / per-invocation), in addition to `.cartog.toml`:
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `CARTOG_DB` | auto-detect | Database path (same as `--db`). |
+| `CARTOG_MCP_FEDERATED` | unset | `1`/`true` gives `cartog serve` full cross-project access, like `--federated`, unless the config says `[mcp] federated = false`. The Claude Code plugin sets it from its `federated` option. |
 | `CARTOG_AUTO_INIT` | unset | Opt a config-less project into indexing. Set to any non-empty value to let `cartog index` / `rag index` / `watch` (and the MCP write tools + watcher) create a `.cartog/` with in-memory defaults: **no `.cartog.toml` is written**. Unset and with no `.cartog.toml` and no existing index, those write paths refuse and `cartog serve` starts degraded (see [the consent gate](#index-creation-consent-gate)). |
 | `CARTOG_JOBS` | CPU count | Parse worker pool size for `cartog index` (clamped `1..=64`). Overrides `[index] jobs`; the `--jobs` flag overrides it. |
 | `CARTOG_LSP_MAX_SERVERS` | `min(langs, 4)` | Max concurrent LSP servers in the indexer's edge pass. Overrides `[lsp] max_concurrent_servers`; `1` forces serial. |

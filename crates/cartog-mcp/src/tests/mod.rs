@@ -7,12 +7,16 @@ mod federated;
 mod handlers;
 mod lsp_gate;
 mod plugin_pin;
+mod project;
 mod read_tools;
 mod schema;
 mod search_all;
+mod search_all_semantic;
 mod single_writer;
+mod unknown_args;
 mod update;
 mod validation;
+mod workspace;
 
 /// RAII override of `CARTOG_REGISTRY`, restoring the previous value on drop.
 ///

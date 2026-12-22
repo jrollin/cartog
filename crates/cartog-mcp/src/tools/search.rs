@@ -1,14 +1,22 @@
 //! MCP search/overview tools: search, search_all, stats, map, changes.
 
-use std::sync::Arc;
-
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ErrorData as McpError};
 
+use crate::federation::ENABLE_CODE_ACCESS;
+use crate::tools::search_semantic::{
+    render_semantic, search_all_semantic, SemanticAsk, SEMANTIC_LIMIT,
+};
 use crate::types::*;
 use crate::*;
-use cartog_core::Compact;
+use cartog_core::{printable, Compact};
 use cartog_db::MAX_SEARCH_LIMIT;
 use cartog_indexer as indexer;
+use cartog_rag::search::KindFilter;
+
+/// How many project names each list in a `cartog_search_all` response carries.
+const MAX_NAMED_PROJECTS: usize = 10;
+/// Longest `unreadable` entry, so a long root cause cannot eat the response budget.
+const MAX_UNREADABLE_CHARS: usize = 200;
 
 #[tool_router(router = search_router, vis = "pub(crate)")]
 impl CartogServer {
@@ -30,11 +38,8 @@ impl CartogServer {
         let kind_str = params.kind;
         let file = params.file;
         let limit = params.limit.unwrap_or(30).min(MAX_SEARCH_LIMIT);
-        let db = Arc::clone(&self.db);
-        let cwd = Arc::clone(&self.cwd);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             if query.is_empty() {
                 return Err(mcp_err("query cannot be empty"));
             }
@@ -50,17 +55,11 @@ impl CartogServer {
                 })
                 .transpose()?;
 
-            // Validate file path is within CWD — consistent with cartog_outline / cartog_deps.
-            let validated_file: Option<String> = file
-                .map(|f| {
-                    validate_path_within_cwd_canonical(&f, &cwd)
-                        .map_err(mcp_err)
-                        .map(|p| p.to_string_lossy().into_owned())
-                })
-                .transpose()?;
-            let file_filter = validated_file.as_deref();
+            let file = file.map(|f| t.stored_path(&f)).transpose()?;
+            let file_filter = file.as_deref();
             debug!(query = %query, kind = ?kind_filter, limit, "search");
-            let db = db.lock().map_err(|_| mcp_err("internal error: database lock poisoned (server restart required)"))?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let mut symbols = db
                 .search(&query, kind_filter, file_filter, limit)
                 .map_err(|e| mcp_err(format!("search failed: {e}")))?;
@@ -72,20 +71,21 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&symbols)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(SymbolList { results: symbols }).ok();
-            tool_response(&db, json, structured, "cartog_search", omitted, stale)
+            tool_response(&db, &t.empty_hint(), json, structured, "cartog_search", omitted, t.stale())
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Index statistics summary.
     #[tool(
-        description = "Show index health: file count, symbol count, edge count, and edge resolution buckets. Use to verify the index is built and check coverage. Not for: finding code (use cartog_search or cartog_rag_search). Returns: {num_files, num_symbols, num_edges, num_resolved, num_unresolvable, num_external, languages, symbol_kinds, role, watcher_active, plugin_pin?, update_command?}. plugin_pin/update_command appear only when this binary is older than the installed Claude Code plugin's pin. num_external counts edges whose LSP-resolved target lives outside the indexed root (stdlib, deps, node_modules).",
+        description = "Show index health: file count, symbol count, edge count, and edge resolution buckets. Use to verify the index is built and check coverage. Not for: finding code (use cartog_search or cartog_rag_search). Returns: {num_files, num_symbols, num_edges, num_resolved, num_unresolvable, num_external, languages, symbol_kinds, role, watcher_active, plugin_pin?, update_command?, wal_bytes?}. wal_bytes appears only when the WAL file is abnormally large. plugin_pin/update_command appear only when this binary is older than the installed Claude Code plugin's pin. num_external counts edges whose LSP-resolved target lives outside the indexed root (stdlib, deps, node_modules).",
         annotations(title = "Index stats", read_only_hint = true, open_world_hint = false),
         output_schema = output_schema_for::<StatsResult>()
     )]
-    pub(crate) async fn cartog_stats(&self) -> Result<CallToolResult, McpError> {
-        let db = Arc::clone(&self.db);
+    pub(crate) async fn cartog_stats(
+        &self,
+        Parameters(params): Parameters<StatsParams>,
+    ) -> Result<CallToolResult, McpError> {
         let role = self.role.load();
         let watcher_active = self
             .watcher_active
@@ -93,15 +93,23 @@ impl CartogServer {
         let degraded = self.is_degraded();
         // Already `None` when degraded: an unconfigured project gets no drift output.
         let behind = self.behind_plugin_pin().cloned();
+        let workspace = self.workspace_advice();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!("stats");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let stats = db
                 .stats()
                 .map_err(|e| mcp_err(format!("stats query failed: {e}")))?;
+            let foreign = t.is_foreign();
+            let empty = stats.num_files == 0;
+            let workspace = workspace.filter(|_| empty && !foreign);
+            let behind = behind.filter(|_| !foreign);
+
+            // Read before `log_tool_query`: a write may reset the WAL.
+            let wal_bytes = db.wal_size_bytes();
+            let wal_warning = cartog_db::wal_size_warning(wal_bytes);
 
             // `watcher_active=false` on a Primary means either the user did not
             // request `--watch`, or a post-promotion watcher spawn failed (e.g.,
@@ -112,22 +120,49 @@ impl CartogServer {
                 stats,
                 role,
                 watcher_active,
-                degraded,
+                degraded: degraded && !foreign,
                 plugin_pin: behind.as_ref().map(|p| p.version.clone()),
                 update_command: behind.map(|p| p.update_command),
+                wal_bytes: wal_warning.is_some().then_some(wal_bytes),
             };
-            let json = serde_json::to_string_pretty(&result)
+            let mut value = serde_json::to_value(&result)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
-            let structured = serde_json::to_value(&result).ok();
+            // Both describe this server, not another project.
+            if foreign {
+                if let Some(map) = value.as_object_mut() {
+                    map.remove("role");
+                    map.remove("watcher_active");
+                }
+            }
+            let json = if foreign {
+                serde_json::to_string_pretty(&value)
+            } else {
+                serde_json::to_string_pretty(&result)
+            }
+            .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
+            let structured = Some(value);
+            let seeded = seed_banner(&db).unwrap_or_default();
             // cartog_stats bypasses tool_response_named so it must log itself
             // — otherwise MCP-side stats calls disappear from
             // `cartog stats --savings`. Skip the write when degraded (the
             // in-memory placeholder is discarded; logging is pointless noise).
-            if !degraded {
+            // A foreign database is read-only, so nothing is logged there.
+            if !degraded || foreign {
                 log_tool_query(&db, "cartog_stats");
             }
             // Lead with a plain-text degraded banner so a human reading the
             // tool result sees the "no index yet" state, not just empty counts.
+            if let Some(advice) = workspace {
+                return Ok(success_result(format!("{advice}\n{json}"), structured));
+            }
+            if foreign {
+                let hint = match &wal_warning {
+                    _ if empty => format!("{}\n", t.empty_hint()),
+                    Some(w) => format!("warning: {w}\n"),
+                    None => String::new(),
+                };
+                return Ok(success_result(format!("{seeded}{hint}{json}"), structured));
+            }
             if degraded {
                 // Mirrors `refuse_if_degraded`: deliberately does not claim the
                 // config is *absent*. A present but rejected `.cartog.toml` also
@@ -141,10 +176,13 @@ impl CartogServer {
                     relaunch.\n";
                 return Ok(success_result(format!("{banner}{json}"), structured));
             }
-            Ok(success_result(json, structured))
+            let text = match wal_warning {
+                Some(w) => format!("warning: {w}\n{json}"),
+                None => json,
+            };
+            Ok(success_result(format!("{seeded}{text}"), structured))
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Codebase orientation: file list + top symbols by centrality.
@@ -158,14 +196,11 @@ impl CartogServer {
         Parameters(params): Parameters<MapParams>,
     ) -> Result<CallToolResult, McpError> {
         let limit = params.limit.unwrap_or(50);
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(limit, "map");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let files = db
                 .all_files()
                 .map_err(|e| mcp_err(format!("files query failed: {e}")))?;
@@ -182,10 +217,17 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(&result).ok();
-            tool_response(&db, json, structured, "cartog_map", omitted, stale)
+            tool_response(
+                &db,
+                &t.empty_hint(),
+                json,
+                structured,
+                "cartog_map",
+                omitted,
+                t.stale(),
+            )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Show symbols affected by recent git changes.
@@ -204,10 +246,8 @@ impl CartogServer {
     ) -> Result<CallToolResult, McpError> {
         let commits = params.commits.unwrap_or(5);
         let kind_str = params.kind;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             let kind_filter = kind_str
                 .as_deref()
                 .map(|s| {
@@ -221,13 +261,16 @@ impl CartogServer {
 
             debug!(commits, kind = ?kind_filter, "changes");
 
-            let root = std::env::current_dir()
-                .map_err(|e| mcp_err(format!("cannot determine CWD: {e}")))?;
-
-            let changed_files = indexer::git_recently_changed_files(&root, commits)
+            let changed_files = if t.is_foreign() {
+                t.note("Unstaged edits in that project are not listed: reading them would run its git filters.");
+                indexer::git_recently_changed_files_foreign(&t.root, commits)
+            } else {
+                indexer::git_recently_changed_files(&t.root, commits)
+            }
                 .map_err(|e| mcp_err(format!("git changes failed: {e}")))?;
 
-            let db = db.lock().map_err(|_| mcp_err("internal error: database lock poisoned (server restart required)"))?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let mut symbols = db
                 .symbols_for_files(&changed_files, kind_filter)
                 .map_err(|e| mcp_err(format!("symbols query failed: {e}")))?;
@@ -244,10 +287,9 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(&result).ok();
-            tool_response(&db, json, structured, "cartog_changes", omitted, stale)
+            tool_response(&db, &t.empty_hint(), json, structured, "cartog_changes", omitted, t.stale())
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 }
 
@@ -264,18 +306,23 @@ impl CartogServer {
     /// that *are* indexed matters most.
     ///
     /// Unlike `cartog_list_projects`, this **does** open foreign databases, so
-    /// its cost scales with the number of projects queried — hence the
-    /// `max_projects` cap and the `under`/`lang` filters.
+    /// its cost scales with the number of projects queried. Every eligible one is
+    /// queried unless `max_projects` or the `under`/`lang` filters narrow it.
     #[tool(
-        description = "Find a symbol by name across the OTHER cartog-indexed projects on this \
-                       machine (not the current one — use cartog_search for that). Use when the \
-                       symbol's project is unknown: a sibling service, a shared library. Narrow \
+        description = "Search the OTHER cartog-indexed projects on this machine (never the \
+                       current one — use cartog_search or cartog_rag_search for that). By \
+                       default it finds a symbol by name: a sibling service, a shared library. \
+                       Set `semantic: true` for a natural-language question when the project is \
+                       unknown ('which repo handles canary rollouts?'), then drill in by passing \
+                       the matching project's root as `project` to the other cartog tools. Narrow \
                        with `under` (a directory subtree) or `lang`. Results are grouped per \
                        project and ranked within it — cross-project relevance is NOT comparable, \
-                       so there is no merged ranking. Take a result's db_path and pass it as the \
-                       `db` argument of another tool to drill in. Not for: natural-language \
-                       discovery (no federated semantic search exists). Returns: \
-                       {registry_available, projects[{name, db_path, symbols[]}], queried}.",
+                       so there is no merged ranking. semantic=true orders the projects by their \
+                       closest vector match (a heuristic) and shows the best 10; projects without \
+                       comparable embeddings are searched by keywords and listed after. Every \
+                       eligible project is searched unless max_projects caps it. Returns: \
+                       {registry_available, projects[{name, root, db_path, symbols[] | \
+                       results[]}], queried}.",
         annotations(
             title = "Search all projects",
             read_only_hint = true,
@@ -291,32 +338,43 @@ impl CartogServer {
         Parameters(params): Parameters<SearchAllParams>,
     ) -> Result<CallToolResult, McpError> {
         let db_path = self.db_path.clone();
+        let registry = self.registry.clone();
+        let federation = self.federation();
+        let provider = Arc::clone(&self.embedding_provider);
         tokio::task::spawn_blocking(move || {
             debug!("search_all: {}", params.query);
+            let semantic = params.semantic.unwrap_or(false);
+            if semantic && !federation.reads_code() {
+                return Err(mcp_err(format!(
+                    "`semantic: true` returns other projects' code, which this server has no \
+                     access to: {ENABLE_CODE_ACCESS}. Without `semantic`, the search matches \
+                     symbol names."
+                )));
+            }
             if params.query.is_empty() {
                 return Err(mcp_err("query cannot be empty"));
             }
             let kind = params
                 .kind
                 .as_deref()
+                .filter(|s| !(semantic && *s == "all"))
                 .map(|s| {
                     s.parse::<cartog_core::SymbolKind>()
                         .map_err(|_| mcp_err("invalid symbol kind"))
                 })
                 .transpose()?;
-            let limit = params.limit.unwrap_or(10).min(MAX_SEARCH_LIMIT);
+            let default_limit = if semantic { SEMANTIC_LIMIT } else { 10 };
+            let limit = params.limit.unwrap_or(default_limit).min(MAX_SEARCH_LIMIT);
 
-            let listing = cartog_registry::list_projects(cartog_db::CURRENT_SCHEMA_VERSION);
+            let version = cartog_db::CURRENT_SCHEMA_VERSION;
+            let listing = match &registry {
+                Some(path) => cartog_registry::list_projects_at(path, None, version),
+                None => cartog_registry::list_projects(version),
+            };
             if !listing.available {
                 // A distinct, honest answer: there is no registry, which is not
                 // the same as "no other project matched".
-                let empty = SearchAllResult {
-                    registry_available: false,
-                    projects: Vec::new(),
-                    queried: 0,
-                    unreadable: Vec::new(),
-                    elided_by_cap: 0,
-                };
+                let empty = SearchAllResult::default();
                 let structured = serde_json::to_value(&empty).ok();
                 return Ok(success_result(
                     "No project registry on this machine, so there are no other projects to \
@@ -326,14 +384,28 @@ impl CartogServer {
                 ));
             }
 
-            let (candidates, elided_by_cap) = select_fanout_candidates(
+            let (candidates, skipped) = select_fanout_candidates(
                 listing.projects,
                 &db_path,
                 params.under.as_deref(),
                 params.lang.as_deref(),
-                params.max_projects.unwrap_or(10),
+                params.max_projects,
             );
             let queried = candidates.len();
+
+            if semantic {
+                let all_kinds = params.kind.as_deref() == Some("all");
+                let ask = SemanticAsk {
+                    query: &params.query,
+                    kind: match kind {
+                        Some(kind) => KindFilter::Exact(kind),
+                        None if all_kinds => KindFilter::All,
+                        None => KindFilter::CodeOnly,
+                    },
+                    limit,
+                };
+                return search_all_semantic(&ask, &provider, candidates, skipped);
+            }
 
             let mut projects = Vec::new();
             let mut unreadable = Vec::new();
@@ -345,7 +417,12 @@ impl CartogServer {
                         root: row.root.display().to_string(),
                         db_path: row.db_path.display().to_string(),
                         description: row.description.as_ref().map(|d| d.text.clone()),
+                        description_source: row
+                            .description
+                            .as_ref()
+                            .map(|d| d.source.as_str().to_string()),
                         symbols,
+                        ..Default::default()
                     }),
                     // Carry the root cause: schema drift, a corrupt file, an
                     // EACCES and a SQLITE_BUSY need different fixes, so one
@@ -356,35 +433,8 @@ impl CartogServer {
                 }
             }
 
-            // Trim whole projects at the element level so the text block and
-            // `structuredContent` are bounded together — an outputSchema tool
-            // must always return structuredContent, and `success_result` never
-            // re-clamps the structured half, so this trim is its only bound
-            // (cf. PR #151).
-            //
-            // Budgeted against the *envelope*, not the bare array, exactly as
-            // `projects::trim_to_budget` does: the wrapper fields plus this
-            // payload's extra nesting level (`projects[]` each holding
-            // `symbols[]`) pushed a bare-array fit of 63,272 bytes to 67,701
-            // serialized — over the cap. `unreadable` shares the same envelope,
-            // so its up-to-50 root-cause strings are covered by the haircut.
-            let envelope_budget = mcp_list_budget().saturating_sub(mcp_list_budget() / 8);
-            let (projects, omitted) = fit_to_budget(projects, envelope_budget);
-
-            let result = SearchAllResult {
-                registry_available: true,
-                projects,
-                queried,
-                unreadable,
-                elided_by_cap,
-            };
-            let mut text = render_search_all(&result, &params.query);
-            if omitted > 0 {
-                text.push_str(&format!(
-                    "\n({omitted} more project(s) with matches omitted to fit the response \
-                     budget.)\n"
-                ));
-            }
+            let result = assemble_search_all(projects, unreadable, skipped, queried);
+            let text = render_search_all(&result, &params.query, federation);
             let structured = serde_json::to_value(&result).ok();
             Ok(success_result(text, structured))
         })
@@ -393,7 +443,69 @@ impl CartogServer {
     }
 }
 
-/// Choose which projects a fan-out queries, and count what the cap left out.
+/// Bound every list and trim matched projects to the response budget.
+///
+/// `success_result` never re-clamps `structuredContent` (cf. PR #151), so this
+/// element-level trim is its only bound.
+pub(crate) fn assemble_search_all(
+    projects: Vec<ProjectMatches>,
+    unreadable: Vec<String>,
+    skipped: Vec<String>,
+    queried: usize,
+) -> SearchAllResult {
+    let base = SearchAllResult::default();
+    assemble_into(base, projects, unreadable, skipped, queried)
+}
+
+/// [`assemble_search_all`] over an envelope that already carries the semantic fields.
+pub(crate) fn assemble_into(
+    base: SearchAllResult,
+    projects: Vec<ProjectMatches>,
+    mut unreadable: Vec<String>,
+    mut skipped: Vec<String>,
+    queried: usize,
+) -> SearchAllResult {
+    let unreadable_omitted = unreadable.len().saturating_sub(MAX_NAMED_PROJECTS);
+    unreadable.truncate(MAX_NAMED_PROJECTS);
+    for entry in &mut unreadable {
+        if let Some((cut, _)) = entry.char_indices().nth(MAX_UNREADABLE_CHARS) {
+            entry.truncate(cut);
+            entry.push_str("...");
+        }
+    }
+    let elided_by_cap = skipped.len();
+    skipped.truncate(MAX_NAMED_PROJECTS);
+    let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
+
+    let mut result = SearchAllResult {
+        registry_available: true,
+        queried,
+        unreadable,
+        unreadable_omitted,
+        elided_by_cap,
+        skipped_projects: skipped,
+        ..base
+    };
+    // Budgeted against the envelope: an eighth for the extra nesting level, then
+    // the other fields, then the names of whatever gets trimmed.
+    let overhead = serde_json::to_string_pretty(&result).map_or(0, |s| s.len());
+    let trimmed_names = serde_json::to_string_pretty(&names[..names.len().min(MAX_NAMED_PROJECTS)])
+        .map_or(0, |s| s.len());
+    let budget = mcp_list_budget()
+        .saturating_sub(mcp_list_budget() / 8)
+        .saturating_sub(overhead + trimmed_names);
+    let (kept, omitted) = fit_to_budget(projects, budget);
+    result.omitted_by_budget = omitted;
+    result.omitted_projects = names
+        .into_iter()
+        .skip(kept.len())
+        .take(MAX_NAMED_PROJECTS)
+        .collect();
+    result.projects = kept;
+    result
+}
+
+/// Choose which projects a fan-out queries, and name what the cap left out.
 ///
 /// Mirrors `select_candidates` in `crates/cartog/src/commands/search_all.rs`. The
 /// logic is duplicated rather than shared because no existing crate can host
@@ -403,14 +515,15 @@ impl CartogServer {
 ///
 /// Excludes the caller's own project — `cartog_search` covers that, and
 /// including it would double-report every hit. Orders most-symbols-first so
-/// the cap keeps substantial projects rather than registry order.
+/// a cap keeps substantial projects rather than registry order. No cap means
+/// every eligible project.
 pub(crate) fn select_fanout_candidates(
     rows: Vec<cartog_registry::ProjectRow>,
     current_db: &Path,
     under: Option<&str>,
     lang: Option<&str>,
-    max_projects: usize,
-) -> (Vec<cartog_registry::ProjectRow>, usize) {
+    max_projects: Option<usize>,
+) -> (Vec<cartog_registry::ProjectRow>, Vec<String>) {
     let current = (!current_db.as_os_str().is_empty())
         .then(|| cartog_registry::slot_for_db("serve", current_db));
     let under = under.map(|u| canonical_path(Path::new(u)));
@@ -442,10 +555,13 @@ pub(crate) fn select_fanout_candidates(
             .then_with(|| a.display_name().cmp(b.display_name()))
     });
 
-    let cap = max_projects.clamp(1, 50);
-    let elided = kept.len().saturating_sub(cap);
-    kept.truncate(cap);
-    (kept, elided)
+    let cap = max_projects.map_or(kept.len(), |c| c.max(1).min(kept.len()));
+    let skipped = kept
+        .split_off(cap)
+        .iter()
+        .map(|r| r.display_name().to_string())
+        .collect();
+    (kept, skipped)
 }
 
 /// Query one foreign project, read-only.
@@ -493,13 +609,24 @@ pub(crate) fn canonical_path(p: &Path) -> std::path::PathBuf {
 
 /// `pub(crate)` for `tests/search_all.rs`, which drives this pure renderer
 /// directly; no production caller outside this module.
-pub(crate) fn render_search_all(result: &SearchAllResult, query: &str) -> String {
+pub(crate) fn render_search_all(
+    result: &SearchAllResult,
+    query: &str,
+    federation: Federation,
+) -> String {
+    if result.semantic {
+        return render_semantic(result, query);
+    }
     // Builds the header, then *falls through* to the unreadable/elided
     // sections rather than returning. Returning early here reported "no
     // symbols matched" when in truth no database had been read successfully —
     // a false negative that reads as "the symbol is not there".
-    let mut out = if result.projects.is_empty() {
-        let searched = result.queried.saturating_sub(result.unreadable.len());
+    let mut out = if result.projects.is_empty() && result.omitted_by_budget > 0 {
+        format!("Matches for '{query}' were found, but none fits the response budget.\n")
+    } else if result.projects.is_empty() {
+        let searched = result
+            .queried
+            .saturating_sub(result.unreadable.len() + result.unreadable_omitted);
         if result.queried == 0 {
             // Nothing was selected, so nothing was searched. Saying "no symbols
             // matching" implies otherwise, and an agent reads that as "the
@@ -509,9 +636,9 @@ pub(crate) fn render_search_all(result: &SearchAllResult, query: &str) -> String
             // two of the reasons a row is dropped. Self-exclusion (this is the
             // only registered project) and a `missing` marker both run first,
             // and the earlier wording sent a reader to widen a filter they had
-            // never set. The cap cannot land here at all — it clamps to >= 1 and
-            // truncates after counting, so an elision always leaves a candidate
-            // queried (`the_cap_cannot_elide_every_candidate` in the MCP tests).
+            // never set. The cap cannot land here at all — its minimum is 1, so an
+            // elision always leaves a candidate queried
+            // (`the_cap_cannot_elide_every_candidate` in the MCP tests).
             format!(
                 "No other indexed project was eligible to search for '{query}'. Check \
                  `cartog_list_projects`: another project must be indexed, not this one, \
@@ -536,30 +663,81 @@ pub(crate) fn render_search_all(result: &SearchAllResult, query: &str) -> String
         )
     };
     for p in &result.projects {
-        out.push_str(&format!("\n{} ({})\n", p.name, p.root));
-        if let Some(d) = &p.description {
-            out.push_str(&format!("  {d}\n"));
-        }
+        push_project_heading(&mut out, p);
         for s in &p.symbols {
             out.push_str(&format!(
                 "  {} — {}:{}\n",
-                s.name, s.file_path, s.start_line
+                printable(&s.name),
+                printable(&s.file_path),
+                s.start_line
             ));
         }
-        out.push_str(&format!("  db: {}\n", p.db_path));
+        if federation.reads_code() {
+            out.push_str(&format!("  project: {}\n", printable(&p.root)));
+        } else {
+            out.push_str(&format!("  --db {}\n", printable(&p.db_path)));
+        }
     }
+    push_search_all_tail(&mut out, result);
+    out
+}
+
+pub(crate) fn printable_all(names: &[String]) -> Vec<String> {
+    names.iter().map(|n| printable(n).into_owned()).collect()
+}
+
+/// Name, root and description of one matched project: all repository-authored.
+pub(crate) fn push_project_heading(out: &mut String, p: &ProjectMatches) {
+    out.push_str(&format!(
+        "\n{} ({})\n",
+        printable(&p.name),
+        printable(&p.root)
+    ));
+    if let Some(d) = &p.description {
+        let source = p.description_source.as_deref().unwrap_or("unknown");
+        out.push_str(&format!("  repo says ({source}): {}\n", printable(d)));
+    }
+}
+
+/// What was not searched or not shown, appended to either rendering.
+pub(crate) fn push_search_all_tail(out: &mut String, result: &SearchAllResult) {
     if !result.unreadable.is_empty() {
+        let total = result.unreadable.len() + result.unreadable_omitted;
         out.push_str(&format!(
-            "\nCould not read {} project(s):\n  {}\n",
-            result.unreadable.len(),
-            result.unreadable.join("\n  "),
+            "\nCould not read {total} project(s):\n  {}\n",
+            result
+                .unreadable
+                .iter()
+                .map(|entry| printable(entry))
+                .collect::<Vec<_>>()
+                .join("\n  "),
         ));
+        if result.unreadable_omitted > 0 {
+            out.push_str(&format!("  and {} more\n", result.unreadable_omitted));
+        }
     }
     if result.elided_by_cap > 0 {
         out.push_str(&format!(
-            "\n{} more project(s) matched but were not queried — raise max_projects.\n",
+            "\n{} more eligible project(s) were NOT searched (max_projects cap): {}. Raise or \
+             omit max_projects to search them.\n",
             result.elided_by_cap,
+            cartog_registry::name_some(
+                &printable_all(&result.skipped_projects),
+                result.elided_by_cap,
+                MAX_NAMED_PROJECTS
+            ),
         ));
     }
-    out
+    if result.omitted_by_budget > 0 {
+        out.push_str(&format!(
+            "\n{} more project(s) with matches omitted to fit the response budget: {}. Narrow \
+             with `under`, `lang` or a lower `limit`.\n",
+            result.omitted_by_budget,
+            cartog_registry::name_some(
+                &printable_all(&result.omitted_projects),
+                result.omitted_by_budget,
+                MAX_NAMED_PROJECTS
+            ),
+        ));
+    }
 }

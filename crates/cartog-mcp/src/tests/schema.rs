@@ -147,7 +147,8 @@ fn tool_response_attaches_structured_content_under_budget() {
     let json = serde_json::to_string_pretty(&symbols).expect("json");
     let structured = serde_json::to_value(SymbolList { results: symbols }).ok();
 
-    let result = tool_response(&db, json, structured, "cartog_search", 0, None).expect("response");
+    let result =
+        tool_response(&db, "", json, structured, "cartog_search", 0, None).expect("response");
 
     let structured = result
         .structured_content
@@ -210,7 +211,7 @@ fn oversized_result_bounds_text_and_structured_together() {
     let structured = Some(serde_json::json!({ "results": kept }));
 
     let result =
-        tool_response(&db, json, structured, "cartog_search", omitted, None).expect("response");
+        tool_response(&db, "", json, structured, "cartog_search", omitted, None).expect("response");
 
     let structured = result
         .structured_content
@@ -246,7 +247,8 @@ fn tool_response_with_banner_stays_under_cap() {
     let json = format!("[\"{big}\"]");
     // rag_pending on a rag tool fires the longest banner.
     let stale = Some(snap(9, 0, 0));
-    let result = tool_response(&db, json, None, "cartog_rag_search", 0, stale).expect("response");
+    let result =
+        tool_response(&db, "", json, None, "cartog_rag_search", 0, stale).expect("response");
     let text = &result
         .content
         .first()
@@ -274,7 +276,8 @@ fn tool_response_banner_plus_suffix_stays_under_cap() {
     let payload = "y".repeat(cap - 200);
     let json = format!("[\"{payload}\"]");
     let stale = Some(snap(3, 0, 0));
-    let result = tool_response(&db, json, None, "cartog_rag_search", 0, stale).expect("response");
+    let result =
+        tool_response(&db, "", json, None, "cartog_rag_search", 0, stale).expect("response");
     let text = &result
         .content
         .first()
@@ -301,6 +304,7 @@ fn stats_result_flattens_index_stats() {
         degraded: false,
         plugin_pin: None,
         update_command: None,
+        wal_bytes: None,
     };
     let value = serde_json::to_value(&result).expect("serialize");
     let obj = value.as_object().expect("object");

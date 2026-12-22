@@ -59,6 +59,8 @@ rank = match_tier + kind_penalty
 | `DbError` / `DbResult` | Crate error type and result alias |
 | `EmbeddingFingerprint` | Records the embedding strategy so a format change triggers re-embed |
 | `checkpoint_wal()` | Force a WAL checkpoint (used before backups / handoff) |
+| `wal_size_bytes()` | Size of the `-wal` file (`wal_size_warning` and `WAL_WARN_BYTES` give the threshold) |
+| `WorktreeSeed::apply(target, root)` | Copy the main checkout's index into a new linked worktree database |
 | `CURRENT_SCHEMA_VERSION` / `DEFAULT_EMBEDDING_DIM` | Schema migration target and default vector dimension |
 
 ## Crate dependencies

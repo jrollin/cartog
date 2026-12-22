@@ -70,6 +70,14 @@ Query
 
 Returns the first non-empty result. Only FTS5 syntax errors trigger fallback, real DB errors propagate.
 
+## Other projects
+
+A search over another project embeds the query with this server's provider. If that project's
+vectors came from another model, or it has none, the vector step is skipped and the search is
+keyword-only. Cross-project search (`rag search --all`, `cartog_search_all` with `semantic: true`)
+embeds the query once and also skips the re-ranker: results stay grouped per project, and
+projects are ordered by closest vector match, keyword-only ones last. See [cross-project queries](cross-project-queries.md#step-6-federated-semantic-search).
+
 ## Key constants
 
 | Constant | Value | Rationale |

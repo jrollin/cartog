@@ -5,6 +5,7 @@
 //! The spinner/progress plumbing lives in [`super::progress`]; this module holds
 //! the data-path helpers that every command body reaches for.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::Result;
@@ -77,13 +78,28 @@ pub(crate) fn declared_update_for(
 pub(crate) fn open_db(path: &Path, embedding_dim: usize) -> Result<Database> {
     refuse_schema_upgrade_under_live_peer(path, crate::state::default_state_dir().as_deref())?;
     match Database::open_existing(path, embedding_dim) {
-        Ok(db) => Ok(db),
+        Ok(db) => {
+            warn_if_seed_copy(&db);
+            Ok(db)
+        }
         // No index yet → empty in-memory DB; the command returns empty + hint
         // and, crucially, no `.cartog/` is materialized for an un-opted repo.
         Err(DbError::NotFound { .. }) => {
             Database::open_memory().map_err(|e| open_db_error(path, e.into()))
         }
         Err(e) => Err(open_db_error(path, e.into())),
+    }
+}
+
+/// An interrupted first index leaves a worktree with the main checkout's graph.
+fn warn_if_seed_copy(db: &Database) {
+    // Best-effort: a failed lookup only loses the warning.
+    if matches!(db.get_metadata(cartog_db::RESOLVE_PENDING_KEY), Ok(Some(_))) {
+        eprintln!(
+            "warning: this index was copied from the main checkout and is not yet updated for \
+             this worktree; results may describe the main checkout. Run `cartog index .` to \
+             update it."
+        );
     }
 }
 
@@ -164,13 +180,53 @@ pub(crate) fn output<T: Serialize>(
     Ok(())
 }
 
+/// Advice for a `dir` with no index of its own that holds indexed projects.
+///
+/// `None` for a git root or when no registered project lives under `dir`; `cartog init`
+/// there would otherwise merge every project into one index.
+pub(crate) fn workspace_advice(dir: &Path, listing: &cartog_registry::Listing) -> Option<String> {
+    if cartog_core::is_git_root(dir) {
+        return None;
+    }
+    let found = cartog_registry::projects_under(listing, dir);
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "this folder has no index of its own but holds {n} indexed project(s): {names}. `cd` into \
+         one, or run `cartog search <query> --all --under .`; do not index this folder as a whole",
+        n = found.len(),
+        names = cartog_registry::name_some(&found, found.len(), 5),
+    ))
+}
+
+/// [`workspace_advice`] for the current directory and this machine's registry.
+pub(crate) fn launch_workspace_advice() -> Option<String> {
+    let dir = std::env::current_dir().ok()?;
+    let listing = cartog_registry::list_projects(cartog_db::CURRENT_SCHEMA_VERSION);
+    workspace_advice(&dir, &listing)
+}
+
 /// Hint suffix appended to "no result" messages when the index is empty, so a
 /// fresh user can tell "you haven't indexed yet" from a genuine no-match.
 /// Returns `""` when the index has symbols (the common case).
-pub(crate) fn empty_index_hint(db: &Database) -> &'static str {
+pub(crate) fn empty_index_hint(db: &Database) -> Cow<'static, str> {
+    empty_index_hint_with(db, launch_workspace_advice)
+}
+
+/// [`empty_index_hint`] with the workspace lookup injected; it runs only on an empty index.
+fn empty_index_hint_with(
+    db: &Database,
+    advice: impl FnOnce() -> Option<String>,
+) -> Cow<'static, str> {
     match db.is_empty() {
-        Ok(true) => " (index is empty — run 'cartog init' then 'cartog index .' first)",
-        _ => "",
+        Ok(true) => match advice() {
+            Some(a) => Cow::Owned(format!(" ({a})")),
+            None => {
+                Cow::Borrowed(" (index is empty — run 'cartog init' then 'cartog index .' first)")
+            }
+        },
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -425,13 +481,13 @@ mod tests {
     fn empty_index_hint_present_on_fresh_db() {
         // Non-empty case is covered by cartog-db's is_empty_reflects_symbol_presence.
         let db = Database::open_memory().unwrap();
-        assert!(empty_index_hint(&db).contains("cartog index"));
+        assert!(empty_index_hint_with(&db, || None).contains("cartog index"));
     }
 
     #[test]
     fn empty_index_hint_mentions_init() {
         let db = Database::open_memory().unwrap();
-        assert!(empty_index_hint(&db).contains("cartog init"));
+        assert!(empty_index_hint_with(&db, || None).contains("cartog init"));
     }
 
     #[test]
@@ -519,5 +575,57 @@ mod tests {
                 max_bytes
             );
         }
+    }
+
+    fn listing_with(root: &Path) -> cartog_registry::Listing {
+        std::fs::create_dir_all(root).unwrap();
+        cartog_registry::Listing {
+            available: true,
+            projects: vec![cartog_registry::ProjectRow {
+                id: "serve-x".to_string(),
+                db_path: root.join(".cartog/db.sqlite"),
+                root: root.to_path_buf(),
+                name: "x".to_string(),
+                declared_name: None,
+                description: None,
+                languages: Vec::new(),
+                schema_version: None,
+                file_count: None,
+                symbol_count: None,
+                edge_count: None,
+                resolved_count: None,
+                embedding_count: None,
+                embed_provider: None,
+                embed_model: None,
+                embed_dim: None,
+                last_indexed: None,
+                last_seen: 0,
+                markers: cartog_registry::Markers::default(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_folder_holding_indexed_projects_is_not_told_to_index_itself() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let listing = listing_with(&dir.path().join("svc"));
+        let db = Database::open_memory().unwrap();
+
+        let hint = empty_index_hint_with(&db, || workspace_advice(dir.path(), &listing));
+
+        assert!(hint.contains("1 indexed project(s): svc"), "got: {hint}");
+        assert!(hint.contains("--all --under ."), "got: {hint}");
+        assert!(!hint.contains("cartog init"), "got: {hint}");
+    }
+
+    #[test]
+    fn a_git_root_keeps_the_usual_advice_even_with_projects_under_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/HEAD"), "ref: x\n").unwrap();
+
+        let advice = workspace_advice(dir.path(), &listing_with(&dir.path().join("svc")));
+
+        assert_eq!(advice, None);
     }
 }

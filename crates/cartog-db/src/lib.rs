@@ -274,6 +274,9 @@ pub const EMBED_MODEL_KEY: &str = "embedding_model";
 /// which is exactly why a test pins it against the row the store writes.
 pub const EMBED_DIMENSION_KEY: &str = "embedding_dimension";
 
+/// Metadata key set on a seeded copy: the next index pass re-resolves edges globally.
+pub const RESOLVE_PENDING_KEY: &str = "seed_resolve_pending";
+
 /// Metadata key holding the graph-schema version.
 ///
 /// Public for the same reason as the `EMBED_*` keys: an out-of-crate reader
@@ -395,6 +398,25 @@ pub(crate) const CHECKPOINT_BUSY_TIMEOUT_MS: u64 = 250;
 ///
 /// Sized above a typical index transaction so steady-state passes don't regrow it each time.
 pub(crate) const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// WAL size above which the user is warned: several times the reset limit, so
+/// one large write pass does not trip it.
+pub const WAL_WARN_BYTES: u64 = 4 * JOURNAL_SIZE_LIMIT_BYTES.unsigned_abs();
+
+/// The warning for an oversized WAL, or `None` at or below [`WAL_WARN_BYTES`].
+#[must_use]
+pub fn wal_size_warning(wal_bytes: u64) -> Option<String> {
+    const MIB: u64 = 1024 * 1024;
+    (wal_bytes > WAL_WARN_BYTES).then(|| {
+        format!(
+            "WAL file is {} MiB (it normally resets to {} MiB or less): another cartog process \
+             is likely holding a read open. Stop or restart long-running `cartog serve` \
+             processes; the next index pass then resets it.",
+            wal_bytes / MIB,
+            JOURNAL_SIZE_LIMIT_BYTES.unsigned_abs() / MIB
+        )
+    })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -1053,7 +1075,11 @@ fn backup_before_destructive_migration(
 
 // The `Database` inherent impl is split across `store/` submodules for
 // navigability; each file holds one cohesive cluster of methods.
+mod seed;
+#[cfg(test)]
+use seed::publish;
 mod store;
+pub use seed::WorktreeSeed;
 pub use store::queries::PathHop;
 pub use store::rag::KindScope;
 

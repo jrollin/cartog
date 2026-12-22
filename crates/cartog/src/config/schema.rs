@@ -37,10 +37,11 @@ pub struct CartogConfig {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConfig {
-    /// Expose `cartog_list_projects` and `cartog_search_all`. Default `false`:
-    /// they read the paths and README text of this machine's other indexed
-    /// projects into the session, so a project opts in. `cartog serve
-    /// --federated` also enables them.
+    /// Expose `cartog_list_projects` and `cartog_search_all` (symbol names
+    /// only). Default `false`: they read the paths and README text of this
+    /// machine's other indexed projects into the session. Code access needs
+    /// `cartog serve --federated` or `CARTOG_MCP_FEDERATED`, which an explicit
+    /// `false` here overrides.
     pub federated: Option<bool>,
 }
 
@@ -309,6 +310,7 @@ impl RagConfig {
             retrieval_floor,
             rerank_max,
             rerank_min,
+            ..d
         }
     }
 }

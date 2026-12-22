@@ -188,6 +188,9 @@ pub struct SearchTuning {
     /// Skip the cross-encoder entirely if fewer than this many candidates
     /// survived RRF merge. Keeps small-corpus queries fast.
     pub rerank_min: u32,
+    /// Run the vector leg. Off for a database whose vectors came from another
+    /// model: the search is then keyword-only and the provider is not called.
+    pub use_vectors: bool,
 }
 
 impl Default for SearchTuning {
@@ -197,6 +200,7 @@ impl Default for SearchTuning {
             retrieval_floor: 20,
             rerank_max: 50,
             rerank_min: 8,
+            use_vectors: true,
         }
     }
 }
@@ -241,59 +245,13 @@ pub fn hybrid_search_tuned<E: EmbeddingProvider + ?Sized>(
     reranker: Option<&mut dyn RerankerProvider>,
     tuning: &SearchTuning,
 ) -> Result<HybridSearchResult> {
-    let retrieval_limit = limit
-        .saturating_mul(tuning.retrieval_multiplier)
-        .max(tuning.retrieval_floor);
-
-    // Bias retrieval to the wanted kind so the budget isn't all docs.
-    let scope = kind_filter.scope();
-    let fts_results = fts5_search_safe(db, query, retrieval_limit, scope)?;
-    let fts_count = fts_results.len() as u32;
-
-    let vec_results = if db.embedding_count()? > 0 {
-        vector_search(db, query, retrieval_limit, scope, embedding_provider)?
-    } else {
-        Vec::new()
-    };
-    let vec_count = vec_results.len() as u32;
-
-    let ranked_lists: Vec<(&str, Vec<String>)> =
-        vec![("fts5", fts_results), ("vector", vec_results)];
-    let merged = rrf_merge(&ranked_lists, 60.0);
-    let merged_count = merged.len() as u32;
-
-    let candidate_ids: Vec<String> = merged.iter().map(|(id, _, _)| id.clone()).collect();
-    let symbols = db.get_symbols_by_ids(&candidate_ids)?;
-
-    let score_map: HashMap<&str, (f64, &Vec<String>)> = merged
-        .iter()
-        .map(|(id, score, sources)| (id.as_str(), (*score, sources)))
-        .collect();
-    let symbol_map: HashMap<&str, &Symbol> = symbols.iter().map(|s| (s.id.as_str(), s)).collect();
-
-    let empty_sources = Vec::new();
-    let mut candidates: Vec<SearchResult> = Vec::new();
-    for id in &candidate_ids {
-        if let Some(sym) = symbol_map.get(id.as_str()) {
-            let (score, sources) = score_map
-                .get(id.as_str())
-                .copied()
-                .unwrap_or((0.0, &empty_sources));
-
-            let content = db.get_symbol_content(id)?.map(|(c, _)| c);
-
-            candidates.push(SearchResult {
-                symbol: (*sym).clone(),
-                content,
-                rrf_score: score,
-                rerank_score: None,
-                sources: sources
-                    .iter()
-                    .filter_map(|s| Source::from_label(s))
-                    .collect(),
-            });
-        }
-    }
+    let Retrieval {
+        mut candidates,
+        counts,
+        ..
+    } = retrieve(db, query, limit, &kind_filter, tuning, || {
+        embed_bytes(embedding_provider, query)
+    })?;
 
     let rerank_cap = tuning.rerank_max as usize;
     let rerank_min = tuning.rerank_min as usize;
@@ -311,7 +269,7 @@ pub fn hybrid_search_tuned<E: EmbeddingProvider + ?Sized>(
 
     Ok(sort_filter_and_pack(
         candidates,
-        (fts_count, vec_count, merged_count),
+        counts,
         limit,
         kind_filter,
         !query_wants_tests(query),
@@ -335,6 +293,60 @@ where
     E: EmbeddingProvider + ?Sized,
     F: FnOnce() -> Option<Box<dyn RerankerProvider>>,
 {
+    let Retrieval {
+        mut candidates,
+        counts,
+        ..
+    } = retrieve(db, query, limit, &kind_filter, tuning, || {
+        embed_bytes(embedding_provider, query)
+    })?;
+
+    let rerank_cap = tuning.rerank_max as usize;
+    let rerank_min = tuning.rerank_min as usize;
+    let rerank_slice = if candidates.len() > rerank_cap {
+        &mut candidates[..rerank_cap]
+    } else {
+        &mut candidates[..]
+    };
+    // Only touch the factory once we know we'd actually use its output.
+    let maybe_reranker = reranker_factory
+        .filter(|_| rerank_slice.len() >= rerank_min)
+        .and_then(|f| f());
+    if let Some(mut reranker) = maybe_reranker {
+        rerank_candidates(reranker.as_mut(), query, rerank_slice);
+    }
+
+    Ok(sort_filter_and_pack(
+        candidates,
+        counts,
+        limit,
+        kind_filter,
+        !query_wants_tests(query),
+    ))
+}
+
+/// What the retrieval phase hands to reranking and packing.
+struct Retrieval {
+    candidates: Vec<SearchResult>,
+    /// `(fts, vector, merged)`.
+    counts: (u32, u32, u32),
+    /// Distance of the closest in-scope vector hit.
+    best_distance: Option<f64>,
+}
+
+fn embed_bytes<E: EmbeddingProvider + ?Sized>(provider: &mut E, query: &str) -> Result<Vec<u8>> {
+    Ok(embedding_to_bytes(&provider.embed_query(query)?))
+}
+
+/// FTS5 + vector KNN merged with RRF. `embed` runs only if the vector leg does.
+fn retrieve(
+    db: &Database,
+    query: &str,
+    limit: u32,
+    kind_filter: &KindFilter,
+    tuning: &SearchTuning,
+    embed: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Retrieval> {
     let retrieval_limit = limit
         .saturating_mul(tuning.retrieval_multiplier)
         .max(tuning.retrieval_floor);
@@ -344,11 +356,13 @@ where
     let fts_results = fts5_search_safe(db, query, retrieval_limit, scope)?;
     let fts_count = fts_results.len() as u32;
 
-    let vec_results = if db.embedding_count()? > 0 {
-        vector_search(db, query, retrieval_limit, scope, embedding_provider)?
+    let vec_hits = if tuning.use_vectors && db.embedding_count()? > 0 {
+        vector_search(db, &embed()?, retrieval_limit, scope)?
     } else {
         Vec::new()
     };
+    let best_distance = vec_hits.first().map(|(_, distance)| *distance);
+    let vec_results: Vec<String> = vec_hits.into_iter().map(|(id, _)| id).collect();
     let vec_count = vec_results.len() as u32;
 
     let ranked_lists: Vec<(&str, Vec<String>)> =
@@ -389,28 +403,52 @@ where
         }
     }
 
-    let rerank_cap = tuning.rerank_max as usize;
-    let rerank_min = tuning.rerank_min as usize;
-    let rerank_slice = if candidates.len() > rerank_cap {
-        &mut candidates[..rerank_cap]
-    } else {
-        &mut candidates[..]
-    };
-    // Only touch the factory once we know we'd actually use its output.
-    let maybe_reranker = reranker_factory
-        .filter(|_| rerank_slice.len() >= rerank_min)
-        .and_then(|f| f());
-    if let Some(mut reranker) = maybe_reranker {
-        rerank_candidates(reranker.as_mut(), query, rerank_slice);
-    }
-
-    Ok(sort_filter_and_pack(
+    Ok(Retrieval {
         candidates,
-        (fts_count, vec_count, merged_count),
-        limit,
-        kind_filter,
-        !query_wants_tests(query),
-    ))
+        counts: (fts_count, vec_count, merged_count),
+        best_distance,
+    })
+}
+
+/// A search over a query embedded by the caller.
+#[derive(Debug)]
+pub struct PrecomputedSearch {
+    pub result: HybridSearchResult,
+    /// sqlite-vec distance (L2, lower is closer) of the closest in-scope vector hit.
+    /// Comparable between databases whose vectors share one embedding fingerprint.
+    pub best_distance: Option<f64>,
+}
+
+/// Hybrid search with an already-embedded query and no re-ranking.
+/// `query_vector: None` searches keywords only.
+///
+/// # Errors
+/// Fails when the database cannot be queried.
+pub fn hybrid_search_precomputed(
+    db: &Database,
+    query: &str,
+    limit: u32,
+    kind_filter: KindFilter,
+    query_vector: Option<&[f32]>,
+    tuning: &SearchTuning,
+) -> Result<PrecomputedSearch> {
+    let tuning = SearchTuning {
+        use_vectors: tuning.use_vectors && query_vector.is_some(),
+        ..*tuning
+    };
+    let retrieved = retrieve(db, query, limit, &kind_filter, &tuning, || {
+        Ok(embedding_to_bytes(query_vector.unwrap_or_default()))
+    })?;
+    Ok(PrecomputedSearch {
+        best_distance: retrieved.best_distance,
+        result: sort_filter_and_pack(
+            retrieved.candidates,
+            retrieved.counts,
+            limit,
+            kind_filter,
+            !query_wants_tests(query),
+        ),
+    })
 }
 
 /// Penalty subtracted from a test symbol's rerank score before ordering.
@@ -622,18 +660,14 @@ fn kind_in_scope(kind: SymbolKind, scope: KindScope) -> bool {
     }
 }
 
-/// Vector search: embed the query and find nearest neighbors, biased to `scope`.
-fn vector_search<E: EmbeddingProvider + ?Sized>(
+/// Nearest neighbours of an embedded query with their distances, biased to `scope`.
+fn vector_search(
     db: &Database,
-    query: &str,
+    query_bytes: &[u8],
     limit: u32,
     scope: KindScope,
-    provider: &mut E,
-) -> Result<Vec<String>> {
-    let query_embedding = provider.embed_query(query)?;
-    let query_bytes = embedding_to_bytes(&query_embedding);
-
-    let nn_results = db.vector_search(&query_bytes, limit)?;
+) -> Result<Vec<(String, f64)>> {
+    let nn_results = db.vector_search(query_bytes, limit)?;
 
     // Map embedding IDs back to symbol IDs
     let embedding_ids: Vec<i64> = nn_results.iter().map(|(id, _)| *id).collect();
@@ -641,23 +675,24 @@ fn vector_search<E: EmbeddingProvider + ?Sized>(
     let id_lookup: HashMap<i64, String> = id_map.into_iter().collect();
 
     // Preserve distance ordering
-    let symbol_ids: Vec<String> = nn_results
+    let hits: Vec<(String, f64)> = nn_results
         .iter()
-        .filter_map(|(eid, _)| id_lookup.get(eid).cloned())
+        .filter_map(|(eid, distance)| id_lookup.get(eid).map(|id| (id.clone(), *distance)))
         .collect();
 
     // Post-filter by kind; `All` skips the lookup (unchanged behaviour).
     if matches!(scope, KindScope::All) {
-        return Ok(symbol_ids);
+        return Ok(hits);
     }
+    let symbol_ids: Vec<String> = hits.iter().map(|(id, _)| id.clone()).collect();
     let kinds: HashMap<String, SymbolKind> = db
         .get_symbols_by_ids(&symbol_ids)?
         .into_iter()
         .map(|s| (s.id, s.kind))
         .collect();
-    Ok(symbol_ids
+    Ok(hits
         .into_iter()
-        .filter(|id| kinds.get(id).is_some_and(|&k| kind_in_scope(k, scope)))
+        .filter(|(id, _)| kinds.get(id).is_some_and(|&k| kind_in_scope(k, scope)))
         .collect())
 }
 
@@ -2054,6 +2089,33 @@ mod tests {
                 .all(|r| r.symbol.kind == SymbolKind::Function),
             "kind filter keeps only functions"
         );
+    }
+
+    #[test]
+    fn without_vectors_the_provider_is_never_called() {
+        let db = Database::open_memory().unwrap();
+        seed_python_corpus(&db);
+        let mut provider = MockEmbeddingProvider::new(384);
+        crate::indexer::index_embeddings(&db, &mut provider, false, None, None).unwrap();
+        let embedded = provider.embed_count;
+        let keyword_only = SearchTuning {
+            use_vectors: false,
+            ..SearchTuning::default()
+        };
+
+        let result = hybrid_search_tuned(
+            &db,
+            "token",
+            10,
+            KindFilter::All,
+            &mut provider,
+            None,
+            &keyword_only,
+        )
+        .unwrap();
+
+        assert_eq!((result.vec_count, provider.embed_count), (0, embedded));
+        assert!(result.fts_count > 0);
     }
 
     // ── prose→0 regression: kind filtering at retrieval + result tail ──

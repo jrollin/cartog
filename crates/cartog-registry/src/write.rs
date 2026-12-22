@@ -35,7 +35,12 @@ pub fn record_project(facts: &ProjectFacts) {
         // No state dir, or the kill switch is set. Not an error.
         return;
     };
-    if let Err(e) = try_record(&registry, facts) {
+    record_project_at(&registry, facts);
+}
+
+/// [`record_project`] against an explicit registry file.
+pub fn record_project_at(registry: &Path, facts: &ProjectFacts) {
+    if let Err(e) = try_record(registry, facts) {
         tracing::warn!(
             registry = %registry.display(),
             project = %facts.db_path.display(),

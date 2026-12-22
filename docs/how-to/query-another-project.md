@@ -1,156 +1,197 @@
 # How to Query Another Project on This Machine
 
-> For the command reference see [../reference/cli.md](../reference/cli.md#cartog-projects-listforgetprune);
-> for `CARTOG_REGISTRY` see [../reference/config.md](../reference/config.md#environment-variables);
-> for why the registry stores metadata rather than merging graphs see
+> For the command reference see [../reference/cli.md](../reference/cli.md#cartog-projects-listaddscanforgetprune).
+> For the MCP side see [../reference/mcp-tools.md](../reference/mcp-tools.md#querying-another-project-project).
+> For why the registry stores metadata rather than merging graphs see
 > [../explanation/project-registry.md](../explanation/project-registry.md).
 
-cartog indexes one project per database. When a question spans two repositories, a sibling
-service, a shared library, you do not need a merged index: you need the *other* project's
-database path, then any ordinary cartog command with `--db`.
+cartog indexes one project per database. You do not need a merged index to ask about a second
+repository: an agent passes `project` to a read tool, and a shell command passes `--db`.
 
-## The two steps
+## Work from a folder of repositories
+
+The case: your agent session starts in `~/work`, which holds `billing`, `orders` and
+`api-gateway`. `~/work` is not a git repository itself. cartog calls this a workspace folder.
+
+### 1. Index each repository
 
 ```bash
-cartog projects list                 # 1. find the other project
-cartog search CreateOrder --db /path/to/other/.cartog/db.sqlite   # 2. query it
+cd ~/work/billing && cartog init && cartog index --rag
+cd ~/work/orders && cartog init && cartog index --rag
 ```
 
-Every `cartog index`, `cartog rag index`, `cartog pull`, watcher re-index, and `cartog serve`
-startup records its project, so anything you have indexed on this machine is already listed.
-There is nothing to enable.
+`--rag` also builds the embeddings used by semantic search. Drop it for keyword search only.
 
-## When the other project is not listed
+Do not run `cartog init` or `cartog index` in `~/work`. That would put every repository into one
+graph. cartog does not advise it there: it lists the indexed projects and how to reach them.
 
-Registration rides on a write, so a project you indexed a while ago and have not touched since
-may not appear yet. Opening it again is enough, the plugin launches `cartog serve --watch`, and
-a `serve` startup records the project. To make one (or a whole fleet) visible without waiting:
+### 2. Turn on cross-project access
 
-```bash
-cartog projects add ~/work/order-service    # register one existing index
-cartog projects scan ~/work                # register every indexed project under ~/work
-cartog projects scan ~/work --dry-run      # see what that would register first
+It is off by default, because it lets a session read other repositories' code, paths and
+README text.
+
+| Client | How | Access |
+|--------|-----|--------|
+| Claude Code plugin | Set the plugin option `federated` ("Cross-project tools") in `/plugin`, or at install: `claude plugin install cartog@cartog-plugins --config federated=true` | Full |
+| Any MCP client | Start the server with `cartog serve --federated` | Full |
+| One project | Add `[mcp] federated = true` to its `.cartog.toml` | Names only: list projects and search symbol names |
+
+Steps 3 and the semantic search of step 4 need full access.
+
+Restart the client so it reads the tool list again.
+
+Do not add a `.cartog.toml` to the workspace folder only to set this. The file also consents to
+indexing, so cartog would index the whole folder. Use the plugin option or the flag there.
+
+### 3. Query a project
+
+Pass `project` to any read tool. No `cd`, no `--db`:
+
+```text
+cartog_search   { "query": "CreateOrder", "project": "orders" }
+cartog_outline  { "file": "internal/order/order.go", "project": "~/work/orders" }
+cartog_impact   { "name": "CreateOrder", "project": "orders" }
 ```
 
-Neither re-indexes anything: they read the index that is already there, so the project lists
-with its real counts and description but shows `never` for last-indexed until its next real
-`cartog index`. `add` refuses a path with no index rather than registering an empty row, and
-`scan` walks only the directory you name (`--depth`, default 2). See
-[`cartog projects`](../reference/cli.md#cartog-projects-listaddscanforgetprune) for details.
+`project` accepts a project name, a path to any file or folder inside it, or a `db_path` or `id`
+from `cartog_list_projects`. The answer starts with a `Project ...` line. File paths in the answer
+are relative to that project's root, so keep passing the same `project`.
 
-## When you know the symbol but not the project
+### 4. Search when you do not know the project
 
-Searching every indexed project at once is one command, and avoids listing then guessing:
-
-```bash
-cartog search CreateOrder --all                     # every eligible project
-cartog search Shift --all --under ~/work               # only that subtree
-cartog search Shift --all --under ~/work --lang ruby   # and only Ruby projects
+```text
+cartog_search_all { "query": "CreateOrder" }
+cartog_search_all { "query": "retry a failed payment", "semantic": true }
 ```
 
-Results are grouped per project and ranked within each one, and each group prints the `--db`
-path to drill in with. `--limit` applies per project; `--max-projects` (default 10) bounds how
-many databases are opened. Only `search` federates, there is no `--all` for `rag search`,
-because vectors from differently-embedded projects are not comparable. See
-[`cartog search --all`](../reference/cli.md#searching-the-machines-other-projects---all).
+The first matches symbol names. The second searches by meaning, see
+[semantic search across projects](#search-by-meaning).
 
-## Finding the path programmatically
+### 5. Keep the indexes fresh
 
-`--json` gives a stable shape for scripts and agents:
+A foreign project is read as it was last indexed. `cartog_changes` there leaves out unstaged edits. cartog never re-indexes it from your session.
+The `Project ...` line says how many days ago that was. To refresh:
 
 ```bash
-DB=$(cartog projects list --json | jq -r '.projects[] | select(.name=="order-service").db_path')
-cartog search CreateOrder --db "$DB"
-cartog outline internal/order/order.go --db "$DB"
+cd ~/work/orders && cartog index --rag
+```
+
+## Query from a shell
+
+```bash
+cartog projects list                                   # 1. find the other project
+cartog search CreateOrder --db ~/work/orders/.cartog/db.sqlite   # 2. query it
+```
+
+Every command that accepts `--db` works this way: `search`, `outline`, `refs`, `callees`,
+`impact`, `hierarchy`, `deps`, `trace`, `context`, `map`, `stats`, `rag search`.
+
+For scripts, `--json` gives a stable shape:
+
+```bash
+DB=$(cartog projects list --json | jq -r '.projects[] | select(.name=="orders").db_path')
 cartog impact CreateOrder --db "$DB"
 ```
 
-Any command that accepts `--db` works this way, `search`, `outline`, `refs`, `callees`,
-`impact`, `hierarchy`, `deps`, `trace`, `context`, `map`, `stats`, `rag search`.
+## Search every project at once
 
-## From an agent (MCP)
+```bash
+cartog search CreateOrder --all                           # every eligible project
+cartog search Invoice --all --under ~/work                # only that subtree
+cartog search Invoice --all --under ~/work --lang ruby    # and only Ruby projects
+```
 
-The `cartog_list_projects` tool returns the same rows, and `cartog_search_all` mirrors
-`search --all`. Both are **hidden by default**: enable them with `[mcp] federated = true` in the
-project's `.cartog.toml` (or `cartog serve --federated`) and restart the client, see
-[mcp-tools.md](../reference/mcp-tools.md#enabling-the-cross-project-tools). An agent asked about a different
-repository should call it, take the `db_path`, and shell out with `--db` rather than guessing
-paths or reading files. `current: true` marks the project the server is already serving, use
-the normal tools for that one.
+Results are grouped per project and ranked within each one. `--limit` applies per project. Every
+eligible project is queried. `--max-projects N` caps that, and the output names what it skipped.
+The current project is not included: a plain `cartog search` covers it. See
+[`cartog search --all`](../reference/cli.md#searching-the-machines-other-projects---all).
+
+### Search by meaning
+
+```bash
+cartog rag search "retry a failed payment" --all --under ~/work
+```
+
+- Every eligible project is searched. The 10 best are shown, the others are named.
+- Results are grouped per project, 3 per project by default (`--limit`), with a short snippet.
+- Projects are ordered by closest vector match, keyword-only ones last. This is a heuristic, not a
+  ranking.
+- A project with no embeddings, or with another embedding model, is matched by keyword only.
+- The re-ranker is not used.
+
+## When a project is not listed
+
+Every `cartog index`, `cartog rag index`, `cartog pull`, watcher re-index and `cartog serve`
+startup records its project. A project indexed a while ago and not touched since may be missing:
+
+```bash
+cartog projects add ~/work/orders      # register one existing index
+cartog projects scan ~/work --dry-run  # see what a scan would register
+cartog projects scan ~/work            # register every indexed project under ~/work
+```
+
+Neither re-indexes. The project shows `never` for last-indexed until its next `cartog index`.
+`add` refuses a path with no index. `scan` walks only the folder you name (`--depth`, default 2).
 
 ## Reading the markers
 
-```
-billing-service    8134 symbols   412 files  rust, markdown    2h ago  [live]
-  /home/u/work/billing-service/.cartog/db.sqlite
-order-service      2201 symbols    98 files  go                3d ago  [stale-schema v6]
-  /home/u/work/order-service/.cartog/db.sqlite
-old-thing             ? symbols      ? files  —                 never   [missing]
+```text
+billing    8134 symbols   412 files  rust, markdown    2h ago  [live]
+  /home/u/work/billing/.cartog/db.sqlite
+orders     2201 symbols    98 files  go                3d ago  [stale-schema v6]
+  /home/u/work/orders/.cartog/db.sqlite
+old-thing     ? symbols      ? files  —                never   [missing]
   /home/u/work/old-thing/.cartog/db.sqlite
 ```
 
 | Marker | What to do |
 |--------|-----------|
-| `live` | A `cartog serve`/`watch` peer holds it. Querying with `--db` is still fine (readers do not block). |
-| `stale-schema vN` | Written by an older cartog. Run `cartog index` in that project before querying it. |
+| `live` | A `cartog serve`/`watch` peer holds it. Reading it is still fine. |
+| `stale-schema vN` | Written by an older cartog. Run `cartog index` there before querying it. |
 | `missing` | The database is gone. `cartog projects prune` drops the row. |
-| `embed-mismatch` | Its embeddings use a different provider/model/dimension, so `rag search` scores are not comparable with your other projects. Re-run `cartog rag index` there to align. |
+| `embed-mismatch` | Its embeddings use another model, so semantic queries on it are keyword-only. To align, set the same `[embedding]` settings and run `cartog rag index` there. |
 
-A `?` count means "not known", not zero, the registry caches whatever the writing command
-happened to measure.
+A `?` count means "not known", not zero.
 
-## Give your project a description so agents can route to it
+## Give your project a description
 
-Routing works better when there is something to route on. Add a one-line description to
-`.cartog.toml`:
+Agents route on the description. Add one line to `.cartog.toml`:
 
 ```toml
 [project]
-name        = "order-service"
+name        = "orders"
 description = "Order creation, tracking, and fulfilment."
 ```
 
-No config? cartog falls back to the first prose paragraph of `README.md`, truncated to 280
-characters. A tagline in a blockquote counts as that paragraph; a blockquote that leads with
-a link or image, or that opens a `Note:`/`Warning:` callout, is skipped. Either way, the description
-shows up the next time you `cartog index`, even a no-op incremental pass refreshes it,
-since the registry compares config and README content independently of whether any code
-changed.
-
-`cartog doctor` flags a project with no description from either source (advisory, not an
-error), see [config.md § Project identity](../reference/config.md#project-identity-project).
+Without it, cartog uses the first prose paragraph of `README.md`, truncated to 280 characters.
+A tagline in a blockquote counts. A blockquote that starts with a link, an image, `Note:` or
+`Warning:` is skipped. The next `cartog index` picks the change up, even with no code change.
+`cartog doctor` flags a project with no description (advisory). See
+[config.md § Project identity](../reference/config.md#project-identity-project).
 
 ## Housekeeping
 
 ```bash
 cartog projects prune --dry-run   # what would be dropped
 cartog projects prune             # drop rows whose database is gone
-cartog projects forget <target>   # drop one row; the index itself is untouched
+cartog projects forget <target>   # drop one row; the index is untouched
 ```
 
-`forget` accepts a project id, root path, database path, or name. A **name** is acted on only
-when it identifies exactly one project: two workspaces each holding an `api` directory produce
-two rows named `api`, so an ambiguous name drops nothing and prints the candidate ids.
-
-Forgetting a project does not delete its index, a later `cartog index` there re-registers it.
+`forget` accepts a project id, root path, database path, or name. An ambiguous name drops nothing
+and prints the candidate ids. A later `cartog index` registers the project again.
 
 ## Turning the registry off
 
 ```bash
-export CARTOG_REGISTRY=            # empty: disables both reads and writes
+export CARTOG_REGISTRY=            # empty: disables reads and writes
 export CARTOG_REGISTRY=/shared/projects.sqlite   # or relocate it (absolute paths only)
 ```
 
-With it disabled, `cartog projects list` reports that there is no registry rather than an
-empty list, and no command records anything. A relative path is refused, it would give every
-directory its own registry, which defeats the purpose.
+With it disabled, `cartog projects list` says there is no registry, and `project` cannot resolve.
 
 ## What this does not do
 
-- **No cross-project edges.** A call from one repository into another is not an edge; each
-  index is independent. Ask each project separately.
-- **No merged ranking across projects.** `search --all` fans out and groups results per
-  project; there is no cross-project relevance score, and no `--all` for `rag search`.
-- **No description for a project that never wrote one.** Routing by intent depends on a
-  `[project] description` or a README opening paragraph existing in the target repo. Without
-  either, the signal falls back to name, languages, and size.
+- No cross-project edges. A call from one repository into another is not an edge.
+- No merged ranking. Results stay grouped per project.
+- No writes. Another project's index is opened read-only.
+- No description for a project that has neither `[project] description` nor a README paragraph.

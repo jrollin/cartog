@@ -13,6 +13,7 @@ cartog index .              # index current directory
 cartog index src/           # index a subdirectory only
 cartog index . --force      # full re-index, bypassing change detection
 cartog index . --jobs 4     # cap the parse worker pool at 4 threads
+cartog index . --rag        # graph pass, then embed what lacks an embedding
 ```
 
 `--jobs N` caps the worker pool for the CPU-bound parse phase (default / `0` =
@@ -31,7 +32,19 @@ On a TTY a spinner shows the live phase with a climbing counter (`parsing M/N fi
 
 Off a TTY (scripts, CI, captured output) `cartog index` prints no progress by default; set `CARTOG_PROGRESS=1` for a plain line on each phase change and every 5 s while a phase runs, with the current counters (a phase shorter than the 200 ms poll can go unprinted). See [config.md](config.md#environment-variables).
 
-`cartog index` does not embed. On a repo that has embeddings, it drops the embedding of every symbol whose body changed, so those symbols have no vector until the next `cartog rag index` or a `cartog serve --watch` / `cartog watch` embed pass. After editing code, `cartog rag index` alone brings both the graph and the embeddings up to date: it runs the same incremental graph refresh first (heuristic edge resolution, no LSP pass), then embeds. See `cartog rag index` in [usage.md](../usage.md).
+`--rag` runs the graph pass, then embeds every symbol that has no embedding. It does not run a
+second graph pass.
+
+| Case | Behaviour |
+|------|-----------|
+| With `--force` | Re-inserting the files drops their embeddings, so all symbols are embedded again |
+| `--json` | The index fields stay top-level, plus a `rag` object (`symbols_embedded`, `symbols_skipped`, `total_content_symbols`) |
+| Embedding fails | Non-zero exit. The graph is already saved: fix the cause, then run `cartog rag index` |
+| Provider fails on every symbol | Non-zero exit |
+| Provider answers but refuses every symbol left to embed | Exit 0 with a warning. Those symbols have no embedding |
+| Ctrl-C while embedding | Exit 0, the graph is saved, `rag` is absent from `--json`. Re-run to finish |
+
+Without `--rag`, `cartog index` does not embed. On a repo that has embeddings, it drops the embedding of every symbol whose body changed, so those symbols have no vector until the next `cartog rag index` or a `cartog serve --watch` / `cartog watch` embed pass. After editing code, `cartog rag index` alone brings both the graph and the embeddings up to date: it runs the same incremental graph refresh first (heuristic edge resolution, no LSP pass), then embeds. See `cartog rag index` in [usage.md](../usage.md).
 
 **Consent gate.** On a project with no `.cartog.toml` and no existing index, `cartog index` (and `cartog rag index`, `cartog watch`) refuse rather than create a `.cartog/` for a project you haven't opted into. Run `cartog init` first (then index), or set `CARTOG_AUTO_INIT=1` to index with defaults without writing a config file. An existing index, or any present `.cartog.toml`, also grants consent. See [config.md § Index-creation consent gate](config.md#index-creation-consent-gate).
 
@@ -66,7 +79,7 @@ repository to look in. It searches this machine's **other** indexed projects
 cartog search CreateOrder --all                          # every eligible project
 cartog search Shift --all --under ~/work                    # only that subtree
 cartog search Shift --all --under ~/work --lang ruby        # and only Ruby projects
-cartog search Widget --all --max-projects 25                # raise the project cap
+cartog search Widget --all --max-projects 25                # search at most 25 projects
 ```
 
 ```text
@@ -95,9 +108,9 @@ on its own, and results stay grouped under the project they came from. So:
   registry row grants discovery, not write access.
 
 `--limit` applies **per project**, so output is bounded by
-`limit x max-projects`. `--max-projects` (default 10, clamped to 1..=50) caps
-how many databases are opened, most-symbols-first; when the cap elides
-candidates the output says so. A project that cannot be read is listed with the
+`limit x queried projects`. Every eligible project is queried, most symbols
+first. `--max-projects N` is an optional cap (minimum 1, no maximum); the
+output names the projects it skipped. A project that cannot be read is listed with the
 **reason** (a schema drift, a corrupt file and a permission error need different
 fixes) rather than silently skipped, including when *nothing* could be read, in
 which case the output says the search could not run rather than reporting a
@@ -107,10 +120,29 @@ no-match that would read as "the symbol is not there". `--under` accepts `~` and
 `--file` is **not** combinable with `--all`: a path in one project means nothing
 in another, so cartog rejects the pair rather than silently ignoring the filter.
 
-There is no `--all` for semantic search: vectors from projects embedded with
-different providers/models/dimensions live in different spaces, so merging their
-scores would be meaningless. See
-[cross-project queries](../explanation/cross-project-queries.md).
+To search the other projects by meaning, use
+[`cartog rag search --all`](#cartog-rag-search-query---all).
+
+### `cartog rag search <query> --all`
+
+Semantic search over the machine's other indexed projects. The current project is not included.
+
+```bash
+cartog rag search "retry a failed payment" --all
+cartog rag search "retry a failed payment" --all --under ~/work --lang go
+```
+
+- The query is embedded once. Every eligible project is searched.
+- Results are grouped per project, each with a short snippet. `--limit` applies per project
+  (default 3).
+- Projects with a match are ordered by closest vector match, keyword-only ones last. This is a
+  heuristic. The best 10 are shown and the others are named.
+- A project with no embeddings, or with another embedding model, is matched by keyword only. The
+  output says why.
+- If the query cannot be embedded, every project is searched by keyword and ordered largest first.
+- The re-ranker is not used.
+- `--kind`, `--under`, `--lang` and `--max-projects` are accepted. Code symbols only unless
+  `--kind` says otherwise.
 
 ### `cartog outline <file>`
 
@@ -274,6 +306,10 @@ Symbols by kind:
   import: 62
   variable: 40
 ```
+
+When the WAL file is over 256 MiB, the output starts with a `Warning: WAL file is ...` line and
+`--json` carries `wal_bytes`. `cartog_stats` carries `wal_bytes` too, and `cartog doctor` marks the
+database row as a warning. See [troubleshooting](../troubleshooting.md#warning-wal-file-is-n-mib).
 
 On an unindexed repo all counts are `0` and the output ends with
 `Index is empty, run \`cartog index .\` to build the code graph.`
@@ -471,7 +507,7 @@ All 10 checks passed
 | git | Inside a git repo | - | Not a git repo |
 | config | `.cartog.toml` found and parsed | No config file (using defaults) | - |
 | paths | Always, an inventory row, not a health check | - | |
-| database | DB exists with indexed data | DB empty or missing | DB cannot be opened |
+| database | DB exists with indexed data | DB empty or missing, or WAL file over 256 MiB | DB cannot be opened |
 | lsp | A server is available for every indexed language | A server is missing, or clangd has no compile database | - |
 | embedding | Local model cached / Ollama reachable | Local model not downloaded | Ollama unreachable / unknown provider |
 | reranker | Model cached / disabled | Model not downloaded | Unknown provider |
@@ -543,10 +579,14 @@ Start cartog as an MCP server over stdio. See [mcp-tools.md](mcp-tools.md) for c
 cartog serve                  # MCP server only
 cartog serve --watch          # MCP server + watcher; auto-embeds if the repo has embeddings
 cartog serve --watch --rag    # force auto-embed even on a not-yet-embedded repo
-cartog serve --federated      # also expose the 2 cross-project tools (off by default)
+cartog serve --federated      # also expose cross-project access (off by default)
 ```
 
-`--federated` exposes `cartog_list_projects` and `cartog_search_all`, the two tools that surface the paths and descriptions of this machine's *other* indexed projects. Off by default; `[mcp] federated = true` in `.cartog.toml` enables them for every client serving the project, and either source is sufficient. See [mcp-tools.md](mcp-tools.md#enabling-the-cross-project-tools).
+`--federated` gives full cross-project access: `cartog_list_projects`, `cartog_search_all` and the
+`project` argument of the read tools. Off by default. `CARTOG_MCP_FEDERATED=1` (the Claude Code
+plugin's option) does the same. `[mcp] federated = true` in `.cartog.toml` only lists and searches
+other projects by symbol name. See
+[mcp-tools.md](mcp-tools.md#enabling-the-cross-project-tools).
 
 When `--watch` is passed, a background file watcher keeps the code graph up to date as you edit, and (when the repo already has embeddings) refreshes RAG embeddings on a deferred timer, no `--rag` needed. The MCP server and watcher share the same SQLite database via WAL mode (concurrent readers are safe).
 
@@ -736,7 +776,7 @@ cartog config            # human-readable
 cartog config --json     # JSON for scripts
 ```
 
-Useful for verifying `[rag]` tuning, watch debounce, and provider selection without running a full command. Also shows `[mcp] federated` (so you can confirm from the CLI whether the cross-project tools are enabled for this project, and whether the value came from config or the default), and the resolved `[project]` name and description (or `(none)` when neither `.cartog.toml` nor `README.md` supplies one), each labeled with its source. `cartog config` bails when the config was rejected rather than showing defaults, so it never misreports a broken `[project]` section as an absent one, see [config.md § Project identity](config.md#project-identity-project).
+Useful for verifying `[rag]` tuning, watch debounce, and provider selection without running a full command. Also shows `[mcp] federated` (the config value and whether it is the default) and the resulting cross-project access: off, names or full, and the resolved `[project]` name and description (or `(none)` when neither `.cartog.toml` nor `README.md` supplies one), each labeled with its source. `cartog config` bails when the config was rejected rather than showing defaults, so it never misreports a broken `[project]` section as an absent one, see [config.md § Project identity](config.md#project-identity-project).
 
 ### `cartog completions <shell>`
 

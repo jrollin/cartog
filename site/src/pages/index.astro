@@ -677,7 +677,7 @@ import { withBase } from "../lib/url";
         </div>
         <div class="feature-card" data-reveal style="--reveal-delay: 0.24s;">
           <h3><span class="feature-icon">🗂️</span> Several repos on one machine</h3>
-          <p>Your agent is in the API gateway; the symbol lives in the orders service. <code>cartog search CreateOrder --all</code> finds it across your <em>other</em> indexed projects and returns the <code>--db</code> path to drill in, the CLI opts in per invocation, with that flag. Giving an <em>agent</em> the same reach is separate and off by default: <code>[mcp] federated</code> adds the two cross-project MCP tools, since those surface other repos' paths and descriptions into a session. One repo? Ignore all of it, there is nothing to configure.</p>
+          <p>Your agent is in the API gateway; the symbol lives in the orders service. <code>cartog search CreateOrder --all</code> finds it across your <em>other</em> indexed projects and <code>cartog rag search --all</code> searches them by meaning. An <em>agent</em> gets the same reach with a <code>project</code> argument on the read tools. That is off by default: turn on the plugin's <code>federated</code> option or <code>serve --federated</code>, since it brings other repos' code into a session. One repo? Ignore all of it, there is nothing to configure.</p>
         </div>
       </div>
 
