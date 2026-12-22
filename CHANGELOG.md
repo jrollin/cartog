@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.39.0] - 2026-12-22
+
+### Bug Fixes
+
+- **index**: Update line numbers of unchanged symbols that moved ([`c4b8db8`](https://github.com/jrollin/cartog/commit/c4b8db81b4667265104257a0da509b03f5f521cc))
+- **config**: Refuse a database path that belongs to another project ([`40a5d16`](https://github.com/jrollin/cartog/commit/40a5d160a4cd4177b35bc6ae1e63c06bdf5bcc73))
+- **config**: Close gaps in the database ownership check ([`276e888`](https://github.com/jrollin/cartog/commit/276e8882a8412b7635cdebff731ebe861398456d))
+
+### Features
+
+- Query and search other indexed projects from one session ([`5772e1f`](https://github.com/jrollin/cartog/commit/5772e1f5eb74239f8da6710a192720f9e85aa0e5))
+
+### Testing
+
+- **self**: Stop macOS from killing the rollback test binary ([`02abfa5`](https://github.com/jrollin/cartog/commit/02abfa5166499a63e16e81d03e693ffaf227e970))
+
 ## [0.38.0] - 2026-12-14
 
 ### Bug Fixes
