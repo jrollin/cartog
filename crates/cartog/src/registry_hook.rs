@@ -36,6 +36,19 @@ pub fn record_indexed(db: &Database, db_path: &Path, root: &Path, declared: Decl
     cartog_registry::record_project(&facts);
 }
 
+/// Record a project after `cartog pull` replaced its index. Without a `root` the
+/// one already recorded is kept.
+pub fn record_pulled(db: &Database, db_path: &Path, root: Option<&Path>, declared: DeclaredUpdate) {
+    let inferred = cartog_registry::infer_root_from_db_path(db_path);
+    let facts = ProjectFacts {
+        last_indexed: Some(now_unix()),
+        declared,
+        root_inferred: root.is_none(),
+        ..facts_with_counts(db, db_path, root.unwrap_or(&inferred))
+    };
+    cartog_registry::record_project(&facts);
+}
+
 /// Record a project's embedding state after `cartog rag index`.
 ///
 /// Carries no `last_indexed`: embedding is not a graph index pass, and claiming

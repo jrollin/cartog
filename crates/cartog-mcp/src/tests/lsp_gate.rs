@@ -320,6 +320,7 @@ fn promoter_args_with_slot(
         watch_requested: false,
         // Temp-dir fixtures: never touch the developer's real registry.
         register_on_promotion: false,
+        project_root: None,
         rag_override: Some(false),
         rag_config: rag::EmbeddingProviderConfig::default(),
         redact: indexer::RedactionConfig::disabled(),

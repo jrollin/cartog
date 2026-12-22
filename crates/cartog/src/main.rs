@@ -9,7 +9,7 @@ use anyhow::Result;
 use cartog_mcp as mcp;
 use clap::Parser;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use cli::{Cli, Command, ProjectsCommand, RagCommand, SelfCommand};
@@ -69,10 +69,16 @@ fn opens_project_db(cmd: &Command) -> bool {
 }
 
 /// A cloned repository must not read or overwrite another project's index.
-fn refuse_foreign_db(db_path: &Path) -> Result<()> {
-    let owner =
-        config::current_project_root().and_then(|root| config::foreign_db_owner(db_path, &root));
-    if let Some(owner) = owner {
+fn refuse_foreign_db(db_path: &Path, root: Option<&Path>) -> Result<()> {
+    // SQLite opens a `file:` URI wherever it points, which the owner check cannot follow.
+    if db_path.to_string_lossy().starts_with("file:") {
+        anyhow::bail!(
+            "`[database] path` in .cartog.toml is a `file:` URI ({}). Use a plain file path, \
+             or pass --db <PATH>.",
+            db_path.display()
+        );
+    }
+    if let Some(owner) = root.and_then(|root| config::foreign_db_owner(db_path, root)) {
         anyhow::bail!(
             "this repository points cartog at {}, the index of another project ({}). \
              Refusing to use it: check `[database] path` in .cartog.toml and any `.cartog` \
@@ -91,6 +97,16 @@ fn refuse_foreign_db(db_path: &Path) -> Result<()> {
 /// gated automatically, not silently bypassed.
 fn is_gated_write_command(cmd: &Command) -> bool {
     indexes_with_config(cmd) && !matches!(cmd, Command::Serve { .. })
+}
+
+/// `path` against the cwd, so the owner check and every open see the same file.
+/// SQLite's `:memory:` and `file:` names are not file paths.
+fn absolute_db_path(path: PathBuf) -> PathBuf {
+    let name = path.to_string_lossy();
+    if name == ":memory:" || name.starts_with("file:") {
+        return path;
+    }
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 /// The directory a command is about to index, when it may seed a new database.
@@ -119,8 +135,7 @@ fn classify_command(cmd: &Command) -> CommandKind {
 }
 
 /// Walk up from cwd to the git root (`cartog_core::is_git_root`); fall back to cwd. Used by `doctor` and `self migrate-db`.
-fn project_root_from_cwd() -> std::path::PathBuf {
-    use std::path::PathBuf;
+fn project_root_from_cwd() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
     loop {
@@ -207,10 +222,18 @@ fn main() -> Result<()> {
     }
     let cartog_config = config_load.config_or_default();
 
-    let db_path = config::resolve_db_path(cli.db.clone(), &cartog_config);
+    let db_path = absolute_db_path(config::resolve_db_path(cli.db.clone(), &cartog_config));
+    let configured_db = cartog_config
+        .database
+        .as_ref()
+        .is_some_and(|d| d.path.is_some());
+    let project_root =
+        config::current_project_root(config_path.as_deref().filter(|_| configured_db));
     if cli.db.is_none() && opens_project_db(&cli.command) {
-        refuse_foreign_db(&db_path)?;
+        refuse_foreign_db(&db_path, project_root.as_deref())?;
     }
+    // What `serve` and `pull` record. `--db` says nothing about which project it serves.
+    let recorded_root = project_root.filter(|_| cli.db.is_none());
     // Consent gate: may we create a fresh `.cartog/` for this project? True when
     // a `.cartog.toml` exists (parsed or not), the DB already exists, or
     // `CARTOG_AUTO_INIT` is set. The explicit one-shot creators (`index` /
@@ -451,6 +474,7 @@ fn main() -> Result<()> {
             remote.as_deref(),
             force,
             no_sign_request,
+            recorded_root.as_deref(),
             cli.json,
         ),
         Command::Config => commands::cmd_config(
@@ -603,6 +627,7 @@ fn main() -> Result<()> {
                 ),
                 plugin_pin: commands::plugin_pin_for_serve(),
                 worktree_seed,
+                project_root: recorded_root,
             };
             let result = runtime.block_on(mcp::run_server(
                 &db_path,

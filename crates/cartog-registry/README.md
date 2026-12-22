@@ -83,6 +83,10 @@ let facts = ProjectFacts {
 };
 ```
 
+  A writer that knows the database but not the project (`serve` or `pull` under
+  `--db`) starts from `ProjectFacts::inferred_root(&db_path)`, which never
+  replaces a root already recorded.
+
   A writer with no config in scope (`serve` startup, the watcher) leaves
   `declared` at its default `DeclaredUpdate::Keep`, which never touches those
   columns. Because editing `README.md` or `.cartog.toml` changes no byte of

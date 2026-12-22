@@ -81,7 +81,7 @@ An explicit `[mcp] federated = false` overrides the environment variable (and so
 not the flag.
 
 ```toml
-# .cartog.toml: names only, for every client that serves this project
+# .cartog.toml: names only (no signatures or docstrings), for every client that serves this project
 [mcp]
 federated = true
 ```
@@ -153,8 +153,10 @@ maximum. The response names what it left out:
 | `omitted_by_budget`, `omitted_projects` | Matches dropped to fit the response size (up to 10 names) |
 
 Two cases are distinct from a no-match. When no candidate could be read, the text says the search
-could not run. When no candidate was eligible, it says nothing was searched. `under` accepts `~`
-and `~/path`. `~user` is left as written.
+could not run. When no candidate was eligible, it says nothing was searched. `under` takes an
+absolute directory, `~` or `~/path`. A relative path is an error, and `~user` is left as written.
+
+With names-only access, the symbols carry no `signature` or `docstring`.
 
 Like `cartog_list_projects`, it is gated by **neither** `refuse_if_degraded` nor
 `refuse_if_read_only`: it never touches *this* project's index, and a server with

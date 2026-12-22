@@ -337,6 +337,14 @@ impl CartogServer {
         &self,
         Parameters(params): Parameters<SearchAllParams>,
     ) -> Result<CallToolResult, McpError> {
+        // The server's working directory means nothing to the caller.
+        if let Some(under) = params.under.as_deref() {
+            if !under.starts_with('~') && !Path::new(under).is_absolute() {
+                return Err(mcp_err(format!(
+                    "`under` must be an absolute directory or start with `~`, got '{under}'"
+                )));
+            }
+        }
         let db_path = self.db_path.clone();
         let registry = self.registry.clone();
         let federation = self.federation();
@@ -410,7 +418,7 @@ impl CartogServer {
             let mut projects = Vec::new();
             let mut unreadable = Vec::new();
             for row in candidates {
-                match query_project(&row, &params.query, kind, limit) {
+                match query_project(&row, &params.query, kind, limit, federation) {
                     Ok(symbols) if symbols.is_empty() => {}
                     Ok(symbols) => projects.push(ProjectMatches {
                         name: row.display_name().to_string(),
@@ -574,11 +582,18 @@ fn query_project(
     query: &str,
     kind: Option<cartog_core::SymbolKind>,
     limit: u32,
+    federation: Federation,
 ) -> anyhow::Result<Vec<cartog_core::Symbol>> {
     let db = cartog_db::Database::open_readonly(&row.db_path)?;
     let mut symbols = db.search(query, kind, None, limit)?;
-    if mcp_compact() {
+    if mcp_compact() || !federation.reads_code() {
         symbols.compact_in_place();
+    }
+    // Docstrings and signatures are source text, which names-only access does not give.
+    if !federation.reads_code() {
+        for symbol in &mut symbols {
+            symbol.signature = None;
+        }
     }
     Ok(symbols)
 }

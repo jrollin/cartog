@@ -31,6 +31,7 @@ pub fn cmd_push(
 }
 
 /// Download an index DB from S3-compatible storage into the local project.
+#[allow(clippy::too_many_arguments)] // thin adapter; every arg is a distinct config source
 pub fn cmd_pull(
     db_path: &Path,
     config: &CartogConfig,
@@ -38,6 +39,7 @@ pub fn cmd_pull(
     cli_remote: Option<&str>,
     force: bool,
     no_sign_request: bool,
+    project_root: Option<&Path>,
     json: bool,
 ) -> Result<()> {
     remote::pull_index(
@@ -47,6 +49,7 @@ pub fn cmd_pull(
         cli_remote,
         force,
         no_sign_request,
+        project_root,
         json,
     )
 }

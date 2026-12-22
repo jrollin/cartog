@@ -34,7 +34,7 @@ README text.
 |--------|-----|--------|
 | Claude Code plugin | Set the plugin option `federated` ("Cross-project tools") in `/plugin`, or at install: `claude plugin install cartog@cartog-plugins --config federated=true` | Full |
 | Any MCP client | Start the server with `cartog serve --federated` | Full |
-| One project | Add `[mcp] federated = true` to its `.cartog.toml` | Names only: list projects and search symbol names |
+| One project | Add `[mcp] federated = true` to its `.cartog.toml` | Names only: list projects and search symbol names (no signatures or docstrings) |
 
 Steps 3 and the semantic search of step 4 need full access.
 

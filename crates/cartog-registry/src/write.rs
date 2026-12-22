@@ -343,8 +343,8 @@ fn upsert(
          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?19,?20,?21)
          ON CONFLICT(id) DO UPDATE SET
              db_path            = excluded.db_path,
-             root               = excluded.root,
-             name               = excluded.name,
+             root               = CASE WHEN ?22 THEN projects.root ELSE excluded.root END,
+             name               = CASE WHEN ?22 THEN projects.name ELSE excluded.name END,
              declared_name      = CASE WHEN ?18 THEN excluded.declared_name
                                        ELSE projects.declared_name END,
              description        = CASE WHEN ?18 THEN excluded.description
@@ -386,6 +386,7 @@ fn upsert(
             declared_name,
             description,
             description_src,
+            facts.root_inferred,
         ],
     )?;
     Ok(())

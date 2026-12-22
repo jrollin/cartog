@@ -88,6 +88,9 @@ pub struct ServerOptions {
     pub plugin_pin: Option<crate::PluginPin>,
     /// Seeds a linked worktree's index when the watcher creates it.
     pub worktree_seed: Option<cartog_db::WorktreeSeed>,
+    /// The project this server serves, recorded in the registry. `None` infers it
+    /// from the database path without replacing a root already recorded.
+    pub project_root: Option<PathBuf>,
 }
 
 /// Outcome of trying to claim the `serve` lock at MCP startup.
@@ -342,7 +345,7 @@ pub async fn run_server(
     // database, not this separate file, but two peers racing one row buys
     // nothing when the primary already wrote it.
     if role == Role::Primary && !server.is_degraded() {
-        register_served_project(db_path);
+        register_served_project(db_path, opts.project_root.as_deref());
     }
 
     // Reflect initial watcher state on the server's flag so `cartog_stats`
@@ -404,6 +407,7 @@ pub async fn run_server(
                     pinned,
                     watch_requested: watch,
                     register_on_promotion: true,
+                    project_root: opts.project_root.clone(),
                     rag_override,
                     rag_config,
                     redact: server.redact,
@@ -510,6 +514,8 @@ pub(crate) struct PromoterArgs {
     /// one can interleave with tests under the other and an RAII restore can
     /// write back the wrong value — un-disabling the registry mid-test.
     pub(crate) register_on_promotion: bool,
+    /// Same as [`ServerOptions::project_root`].
+    pub(crate) project_root: Option<PathBuf>,
     /// Auto-embed override for the post-promotion watcher; `None` = auto-detect.
     pub(crate) rag_override: Option<bool>,
     pub(crate) rag_config: rag::EmbeddingProviderConfig,
@@ -757,7 +763,7 @@ pub(crate) async fn promoter_task(args: PromoterArgs) {
         // a real on-disk database by construction — the promoter only commits
         // after `open_existing_rw` succeeded — so there is no degraded case.
         if args.register_on_promotion {
-            register_served_project(&args.db_path);
+            register_served_project(&args.db_path, args.project_root.as_deref());
         }
 
         info!("promoted to primary for {}", args.db_path.display());
@@ -858,18 +864,18 @@ async fn wait_for_sigterm() {
 /// it, so registration costs no extra query; the registry's upsert leaves every
 /// unknown column at its stored value, so this cannot erase counts an earlier
 /// `cartog index` recorded.
-///
-/// The root is inferred from the database path: `run_server` is handed a
-/// `db_path` and no root.
-fn register_served_project(db_path: &std::path::Path) {
-    let root = cartog_registry::infer_root_from_db_path(db_path);
+fn register_served_project(db_path: &std::path::Path, root: Option<&std::path::Path>) {
+    let identity = match root {
+        Some(root) => cartog_registry::ProjectFacts::identity_only(db_path, root),
+        None => cartog_registry::ProjectFacts::inferred_root(db_path),
+    };
     let probed = cartog_db::read_database_facts_at(db_path);
     let facts = cartog_registry::ProjectFacts {
         schema_version: probed.schema_version,
         embed_provider: probed.embed_provider,
         embed_model: probed.embed_model,
         embed_dim: probed.embed_dim,
-        ..cartog_registry::ProjectFacts::identity_only(db_path, root)
+        ..identity
     };
     cartog_registry::record_project(&facts);
 }

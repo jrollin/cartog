@@ -1006,3 +1006,17 @@ async fn stats_of_another_project_still_warns_about_its_oversized_wal() {
     assert!(text.contains("warning:"), "{text}");
     assert!(structured["wal_bytes"].as_u64().is_some(), "{structured}");
 }
+
+#[tokio::test]
+async fn search_all_refuses_a_relative_under() {
+    let world = World::new();
+    let client = world.client(true).await;
+
+    let args = json!({"query": "billing_charge", "under": "."});
+    let err = call(&client, "cartog_search_all", args).await.unwrap_err();
+
+    assert!(
+        err.contains("`under` must be an absolute directory"),
+        "{err}"
+    );
+}

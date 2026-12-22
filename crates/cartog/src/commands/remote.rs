@@ -533,6 +533,7 @@ mod imp {
         cli_override: Option<&str>,
         force: bool,
         no_sign_request: bool,
+        project_root: Option<&Path>,
         json: bool,
     ) -> Result<()> {
         let url = resolve_remote_url(remote_cfg, cli_override)?;
@@ -780,13 +781,13 @@ mod imp {
         // whose stale sidecars we just removed — mutating a verified artifact
         // as a side effect of bookkeeping. Read-only gives the same counts.
         // (It also skips migrations, which registration must never trigger.)
-        let root = cartog_registry::infer_root_from_db_path(db_path);
-        // The README is read at the *inferred* root, which is right: that is
-        // the project this database describes, and the config in scope is the
-        // one for the working tree the pull ran in.
+        let root = project_root.map_or_else(
+            || cartog_registry::infer_root_from_db_path(db_path),
+            Path::to_path_buf,
+        );
         let declared = crate::commands::shared::declared_update_for(project, &root);
         match cartog_db::Database::open_readonly(db_path) {
-            Ok(db) => crate::registry_hook::record_indexed(&db, db_path, &root, declared),
+            Ok(db) => crate::registry_hook::record_pulled(&db, db_path, project_root, declared),
             Err(e) => tracing::warn!(
                 db = %db_path.display(),
                 error = %e,
@@ -1012,6 +1013,7 @@ pub fn push_index(
 }
 
 #[cfg(feature = "remote-s3")]
+#[allow(clippy::too_many_arguments)] // thin adapter; every arg is a distinct config source
 pub fn pull_index(
     db_path: &Path,
     config: &CartogConfig,
@@ -1019,6 +1021,7 @@ pub fn pull_index(
     cli_override: Option<&str>,
     force: bool,
     no_sign_request: bool,
+    project_root: Option<&Path>,
     json: bool,
 ) -> Result<()> {
     imp::pull_index(
@@ -1028,6 +1031,7 @@ pub fn pull_index(
         cli_override,
         force,
         no_sign_request,
+        project_root,
         json,
     )
 }
@@ -1051,6 +1055,7 @@ pub fn push_index(
 }
 
 #[cfg(not(feature = "remote-s3"))]
+#[allow(clippy::too_many_arguments)]
 pub fn pull_index(
     _db_path: &Path,
     _config: &CartogConfig,
@@ -1058,6 +1063,7 @@ pub fn pull_index(
     _cli_override: Option<&str>,
     _force: bool,
     _no_sign_request: bool,
+    _project_root: Option<&Path>,
     _json: bool,
 ) -> Result<()> {
     bail!(

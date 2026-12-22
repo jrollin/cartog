@@ -140,7 +140,7 @@ pub struct SearchAllParams {
     /// project, returning the best 10 projects with snippets. Default false matches symbol
     /// names only. With true, `kind` also accepts "all" and defaults to code symbols.
     pub semantic: Option<bool>,
-    /// Only search projects whose root is inside this absolute directory
+    /// Only search projects whose root is inside this directory (absolute, or starting with `~`)
     pub under: Option<String>,
     /// Only search projects that indexed this language (e.g. "typescript", "ruby")
     pub lang: Option<String>,

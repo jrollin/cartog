@@ -344,7 +344,8 @@ regardless. See
 
 ### `project` or `semantic: true` is refused although the tools are listed
 
-The server has names-only access, from `[mcp] federated = true`. A repository's file cannot grant
+The server has names-only access, from `[mcp] federated = true` (no code, signatures or
+docstrings). A repository's file cannot grant
 access to other repositories' code. Turn on the plugin's `federated` option, or start
 `cartog serve --federated`.
 
@@ -553,6 +554,14 @@ another project. Using it would show that project's code here, and `cartog index
 - **You did not set this up:** remove the setting or the symlink. Be careful with a repository that
   ships one.
 - **You share one index on purpose:** pass `--db <PATH>` or set `CARTOG_DB`.
+- **The index is yours:** the registry may hold an old root, written by cartog 0.38.0 `serve`.
+  Run `cartog projects forget <database path>`, then `cartog index .` in your project.
+
+The rules are in [reference/config.md](reference/config.md#another-projects-index-is-refused).
+
+### "`[database] path` in .cartog.toml is a `file:` URI"
+
+Write a plain file path instead, or pass `--db <PATH>`.
 
 ### "Warning: WAL file is N MiB"
 

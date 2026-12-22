@@ -469,6 +469,8 @@ fn main_checkout_configured_to_another_index_is_not_a_source() {
     let victim = sb.home.join("victim");
     std::fs::create_dir_all(&victim).unwrap();
     write(&victim, "lib.py", "def secret():\n    return 1\n");
+    // Without a registry, only a project's own index is recognised.
+    sb.git(&victim, &["init", "-q"]);
     sb.index(&victim, &[]);
     let toml = format!(
         "[database]\npath = '{}'\n",

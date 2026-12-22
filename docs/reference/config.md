@@ -38,10 +38,36 @@ This is useful when:
 
 #### Another project's index is refused
 
-A repository's own files cannot send cartog to another project's index. If `[database] path`, or a
-`.cartog` symlink, leads to one, every command that uses the index stops with an error, and nothing
-is read or written. `cartog projects add` and worktree seeding skip it too. To share an index on
-purpose, name it yourself with `--db` or `CARTOG_DB`.
+cartog stops with an error when `[database] path`, or a `.cartog` symlink, leads to another
+project's index. Nothing is read or written. `cartog projects add`, `projects scan` and worktree
+seeding skip it too. `--db` and `CARTOG_DB` are your own choice and are never checked: use them to
+share an index on purpose.
+
+A database inside the project is always allowed. The project is the folder of the `.cartog.toml`
+that sets the path, else the git root, else the current directory. Outside it, the owner of a
+database is:
+
+- the root recorded in the [project registry](../explanation/project-registry.md), when there is one
+- else `<dir>`, for a database at `<dir>/.cartog/db.sqlite` where `<dir>` is a git root or holds a
+  `.cartog.toml`
+
+These owners are also allowed: the enclosing git repository (a monorepo package sharing its index)
+and, from a linked worktree, the main checkout. A `[database] path` written as a `file:` URI is
+refused.
+
+#### Limits
+
+This check stops the simple cases. It is not a complete boundary against a hostile repository.
+
+- An index at a custom location is recognised only through the registry. Without a registry row
+  (registry disabled, or a fresh machine) it is not protected.
+- So is an index in a folder that is neither a git repository nor has a `.cartog.toml`.
+- A folder inside a git repository, such as an unpacked archive, may use that repository's own
+  index.
+- With a custom location, `cartog index <other folder>` records that folder as the owner, and your
+  project can then be refused. `cartog projects forget <db path>` clears it.
+
+Do not run cartog in a repository you do not trust.
 
 ### Override examples
 

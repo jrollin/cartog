@@ -112,9 +112,22 @@ pub struct ProjectFacts {
     /// Whether this writer resolved the project's declared name/description.
     /// [`DeclaredUpdate::Keep`] for any writer without config in scope.
     pub declared: DeclaredUpdate,
+    /// `root` is a guess from `db_path`: a root already recorded is kept.
+    pub root_inferred: bool,
 }
 
 impl ProjectFacts {
+    /// Identity facts for a caller that knows the database but not the project.
+    #[must_use]
+    pub fn inferred_root(db_path: impl Into<PathBuf>) -> Self {
+        let db_path = db_path.into();
+        let root = infer_root_from_db_path(&db_path);
+        Self {
+            root_inferred: true,
+            ..Self::identity_only(db_path, root)
+        }
+    }
+
     /// Facts carrying only the project's identity — no counts.
     ///
     /// Used by triggers that opened a database without measuring it
@@ -143,6 +156,7 @@ impl ProjectFacts {
             embed_dim: None,
             last_indexed: None,
             declared: DeclaredUpdate::Keep,
+            root_inferred: false,
         }
     }
 
