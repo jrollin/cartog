@@ -461,3 +461,22 @@ fn reading_a_copy_not_yet_updated_warns_once_on_stderr() {
         "{warned}"
     );
 }
+
+/// An archive can ship a genuine main checkout and worktree pair.
+#[test]
+fn main_checkout_configured_to_another_index_is_not_a_source() {
+    let sb = Sandbox::new();
+    let victim = sb.home.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    write(&victim, "lib.py", "def secret():\n    return 1\n");
+    sb.index(&victim, &[]);
+    let toml = format!(
+        "[database]\npath = '{}'\n",
+        victim.join(".cartog/db.sqlite").display()
+    );
+    write(&sb.main, ".cartog.toml", &toml);
+
+    let out = sb.index(&sb.wt, &[]);
+
+    assert!(!stderr(&out).contains("seeded from"), "{}", stderr(&out));
+}

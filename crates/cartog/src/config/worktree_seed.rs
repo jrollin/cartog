@@ -30,6 +30,10 @@ pub fn resolve_worktree_seed(
     }
     let main = cartog_core::linked_worktree_main(&root)?;
     let source = resolve_project_at(&main).db_path;
+    // The main checkout's own config may point at yet another project.
+    if super::foreign_db_owner(&source, &main).is_some() {
+        return None;
+    }
     source.is_file().then_some(WorktreeSeed {
         source,
         root,

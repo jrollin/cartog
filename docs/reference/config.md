@@ -36,6 +36,13 @@ This is useful when:
 - Storing the DB outside the repo (e.g., to avoid committing it)
 - Sharing a consistent DB location across team members via `.cartog.toml`
 
+#### Another project's index is refused
+
+A repository's own files cannot send cartog to another project's index. If `[database] path`, or a
+`.cartog` symlink, leads to one, every command that uses the index stops with an error, and nothing
+is read or written. `cartog projects add` and worktree seeding skip it too. To share an index on
+purpose, name it yourself with `--db` or `CARTOG_DB`.
+
 ### Override examples
 
 ```bash

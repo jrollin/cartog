@@ -545,6 +545,15 @@ It is now honored, and takes precedence over `provider`. On an older binary use
 
 ## Database
 
+### "this repository points cartog at ..., the index of another project"
+
+`[database] path` in `.cartog.toml`, or a `.cartog` symlink, leads to an index that belongs to
+another project. Using it would show that project's code here, and `cartog index` would overwrite it.
+
+- **You did not set this up:** remove the setting or the symlink. Be careful with a repository that
+  ships one.
+- **You share one index on purpose:** pass `--db <PATH>` or set `CARTOG_DB`.
+
 ### "Warning: WAL file is N MiB"
 
 The SQLite write-ahead log is over 256 MiB. It normally resets to 64 MiB or less. Another cartog

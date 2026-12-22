@@ -51,6 +51,39 @@ fn indexes_with_config(cmd: &Command) -> bool {
     )
 }
 
+/// Commands that read or write the current project's index.
+fn opens_project_db(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::Config
+            | Command::Init { .. }
+            | Command::Ide { .. }
+            | Command::Install { .. }
+            | Command::Uninstall { .. }
+            | Command::Rag(RagCommand::Setup)
+            | Command::Projects(_)
+            | Command::Self_(_)
+            | Command::Completions { .. }
+            | Command::Manpage
+    )
+}
+
+/// A cloned repository must not read or overwrite another project's index.
+fn refuse_foreign_db(db_path: &Path) -> Result<()> {
+    let owner =
+        config::current_project_root().and_then(|root| config::foreign_db_owner(db_path, &root));
+    if let Some(owner) = owner {
+        anyhow::bail!(
+            "this repository points cartog at {}, the index of another project ({}). \
+             Refusing to use it: check `[database] path` in .cartog.toml and any `.cartog` \
+             symlink. If this is intended, pass --db <PATH> or set CARTOG_DB.",
+            db_path.display(),
+            owner.display()
+        );
+    }
+    Ok(())
+}
+
 /// Explicit one-shot index creators gated by the consent rule: with no config
 /// and no existing index, these refuse rather than materialize a `.cartog/`.
 /// Defined as the `indexes_with_config` set minus `Serve` (which starts
@@ -175,6 +208,9 @@ fn main() -> Result<()> {
     let cartog_config = config_load.config_or_default();
 
     let db_path = config::resolve_db_path(cli.db.clone(), &cartog_config);
+    if cli.db.is_none() && opens_project_db(&cli.command) {
+        refuse_foreign_db(&db_path)?;
+    }
     // Consent gate: may we create a fresh `.cartog/` for this project? True when
     // a `.cartog.toml` exists (parsed or not), the DB already exists, or
     // `CARTOG_AUTO_INIT` is set. The explicit one-shot creators (`index` /

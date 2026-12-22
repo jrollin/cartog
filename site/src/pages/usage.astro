@@ -192,7 +192,7 @@ path = "~/.local/share/cartog/myproject.db"
 
 [embedding]
 provider = "ollama"              <span class="comment"># default is "local"</span></pre>
-        <p>Database path resolution priority: <code>--db</code> flag / <code>CARTOG_DB</code> env > <code>.cartog.toml</code> > git root auto-detection > cwd fallback.</p>
+        <p>Database path resolution priority: <code>--db</code> flag / <code>CARTOG_DB</code> env > <code>.cartog.toml</code> > git root auto-detection > cwd fallback. A <code>[database] path</code> or <code>.cartog</code> symlink that leads to another project's index is refused; use <code>--db</code> or <code>CARTOG_DB</code> to share one on purpose.</p>
 
         <h3 id="config-env">Environment variables</h3>
         <p>Runtime overrides (per-machine / per-invocation), in addition to <code>.cartog.toml</code>:</p>
