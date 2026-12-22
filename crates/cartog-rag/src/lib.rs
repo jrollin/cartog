@@ -14,6 +14,7 @@
 pub mod context;
 #[cfg(feature = "provider-local")]
 pub mod embeddings;
+pub mod fanout;
 pub mod indexer;
 pub mod provider;
 pub mod providers;

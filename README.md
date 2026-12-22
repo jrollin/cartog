@@ -140,6 +140,18 @@ cartog serve --watch --rag       # with live re-indexing + semantic search
 
 Works with Claude Code, Cursor, Windsurf, Zed, OpenCode, any MCP client. Tool output is **compact by default** (locations + signatures + snippet previews, not full bodies) so it stays within an agent's context budget; set `CARTOG_MCP_COMPACT=0` to restore full bodies. On the CLI, `cartog --json --compact …` does the same: ~60% smaller payloads that still carry symbols, signatures, and scores.
 
+### Several repositories
+
+```bash
+cartog index . --rag                        # per repository: graph, then embeddings
+cartog search CreateOrder --all             # find a symbol in your other projects
+cartog rag search "retry a payment" --all   # or search them by meaning
+```
+
+Agents can do the same with a `project` argument on the read tools. It is off by default: turn on
+the Claude Code plugin's `federated` option, or run `cartog serve --federated`. See
+[Query another project](docs/how-to/query-another-project.md).
+
 ### LSP precision, built in
 
 Cartog auto-detects language servers on PATH (rust-analyzer, pyright, typescript-language-server, gopls, ruby-lsp, solargraph, jdtls, csharp-ls, intelephense, dart, sourcekit-lsp, kotlin-language-server, clangd, vue-language-server, svelteserver, astro-ls) and uses them to boost edge resolution from ~25% to **up to 81%**. Enabled by default; results persist in SQLite, pay the cost once. Disable at runtime with `--no-lsp`, or omit at build time with `cargo install cartog --no-default-features`.

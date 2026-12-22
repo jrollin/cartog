@@ -94,33 +94,14 @@ pub fn cmd_rag_index(
     let root = Path::new(path);
     // Install the handler first so Ctrl-C also covers the (potentially long,
     // first-run) embedding-model download inside create_embedding_provider.
-    let cancel = Arc::new(install_cancel_probe());
+    let cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(install_cancel_probe());
     let mut provider = rag::create_embedding_provider(provider_config)?;
-    let mut db = open_db_create(db_path, provider.dimension())?;
-    // A batch run (the plugin starts it in the background) outlasts a first
-    // `cartog index` holding the lock through LSP instead of failing after 5 s.
-    let stop = Arc::clone(&cancel);
-    db.wait_for_writers(
-        RAG_INDEX_LOCK_WAIT,
-        move || stop(),
-        || {
-            let _ = writeln!(
-            SpinnerSafeWriter,
-            "note: another cartog process is writing to this index; waiting up to {} min in total",
-            RAG_INDEX_LOCK_WAIT.as_secs() / 60
-        );
-        },
-    )?;
-    if let Err(e) = db.reconcile_embedding_fingerprint(&rag::fingerprint_of(provider.as_ref())) {
-        // A Ctrl-C during its lock wait surfaces as SQLITE_BUSY, not the cancel error.
-        if cancel() {
-            if !json {
-                eprintln!("Cancelled before indexing; the index was left unchanged.");
-            }
-            return Ok(());
+    let Some(db) = open_for_embedding(db_path, provider.as_ref(), &cancel)? else {
+        if !json {
+            eprintln!("Cancelled before indexing; the index was left unchanged.");
         }
-        return Err(e.context("failed to reconcile embedding fingerprint"));
-    }
+        return Ok(());
+    };
 
     // Progress on stderr; `Spinner::start` self-gates (TTY or CARTOG_PROGRESS).
     let spinner = Spinner::start("Indexing code graph").map(Arc::new);
@@ -153,26 +134,11 @@ pub fn cmd_rag_index(
         Err(e) => return Err(e),
     }
 
-    let spinner = Spinner::start("Embedding symbols").map(Arc::new);
-    let rag_cb = spinner_callback(&spinner, rag::indexer::ProgressUpdate::label);
-    let rag_cb_ref: Option<rag::indexer::ProgressCallback<'_>> =
-        rag_cb.as_ref().map(|f| f as &(dyn Fn(_) + Send + Sync));
-    let rag_cancel: rag::indexer::CancelProbe<'_> = &*cancel;
-    let embed_res =
-        rag::indexer::index_embeddings(&db, provider.as_mut(), force, rag_cb_ref, Some(rag_cancel));
-    drop(rag_cb);
-    stop_spinner(spinner);
-    let result = match embed_res {
-        Ok(r) => r,
-        // Flushed batches persist on an incremental run; a --force/upgrade run
-        // cleared up front, so re-run to rebuild. Either way, re-run to finish.
-        Err(e) if indexer::is_cancelled(&e) || cancel() => {
-            if !json {
-                eprintln!("Embedding cancelled; re-run to finish.");
-            }
-            return Ok(());
+    let Some(result) = embed_symbols(&db, provider.as_mut(), force, &cancel)? else {
+        if !json {
+            eprintln!("Embedding cancelled; re-run to finish.");
         }
-        Err(e) => return Err(e),
+        return Ok(());
     };
 
     // Refresh the project's embedding state in the machine-local registry.
@@ -185,12 +151,119 @@ pub fn cmd_rag_index(
     let declared = super::shared::declared_update_for(project, root);
     crate::registry_hook::record_embedded(&db, db_path, root, declared);
 
-    output(&result, json, None, |r| {
-        format!(
-            "Embedded {} symbols ({} skipped, {} total with content)\n",
-            r.symbols_embedded, r.symbols_skipped, r.total_content_symbols
-        )
-    })
+    output(&result, json, None, render_embed_summary)
+}
+
+pub(crate) fn render_embed_summary(r: &rag::indexer::RagIndexResult) -> String {
+    format!(
+        "Embedded {} symbols ({} skipped, {} total with content)\n",
+        r.symbols_embedded, r.symbols_skipped, r.total_content_symbols
+    )
+}
+
+/// The embedding half of `cartog index --rag`, run after the graph pass committed.
+/// `None` means Ctrl-C; the note is already printed.
+pub(crate) fn embed_after_index(
+    db_path: &Path,
+    root: &Path,
+    provider_config: &rag::EmbeddingProviderConfig,
+    cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    json: bool,
+    declared: cartog_registry::DeclaredUpdate,
+) -> Result<Option<rag::indexer::RagIndexResult>> {
+    let cancelled = || {
+        if !json {
+            eprintln!("Embedding cancelled; the graph index was saved. Re-run to finish.");
+        }
+        Ok(None)
+    };
+    if cancel() {
+        return cancelled();
+    }
+    let mut provider = rag::create_embedding_provider(provider_config)?;
+    let Some(db) = open_for_embedding(db_path, provider.as_ref(), &cancel)? else {
+        return cancelled();
+    };
+    let Some(result) = embed_symbols(&db, provider.as_mut(), false, &cancel)? else {
+        return cancelled();
+    };
+    // Failed symbols are skipped, so nothing embedded is an outage, or only symbols the
+    // provider always refuses: one short text tells them apart.
+    if result.symbols_embedded == 0 && result.symbols_failed > 0 {
+        if provider
+            .embed_document("cartog embedding provider check")
+            .is_err()
+        {
+            anyhow::bail!(
+                "the embedding provider failed on all {} symbols (re-run with RUST_LOG=warn for the cause)",
+                result.symbols_failed
+            );
+        }
+        eprintln!(
+            "warning: {} symbol(s) were refused by the embedding provider and have no embedding \
+             (re-run with RUST_LOG=warn for the cause)",
+            result.symbols_failed
+        );
+    }
+    crate::registry_hook::record_embedded(&db, db_path, root, declared);
+    Ok(Some(result))
+}
+
+/// Open the index for a batch embed: wait out other writers, then reconcile the
+/// embedding fingerprint. `None` means Ctrl-C during that wait.
+fn open_for_embedding(
+    db_path: &Path,
+    provider: &dyn rag::provider::EmbeddingProvider,
+    cancel: &Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<cartog_db::Database>> {
+    let mut db = open_db_create(db_path, provider.dimension())?;
+    // A batch run (the plugin starts it in the background) outlasts a first
+    // `cartog index` holding the lock through LSP instead of failing after 5 s.
+    let stop = Arc::clone(cancel);
+    db.wait_for_writers(
+        RAG_INDEX_LOCK_WAIT,
+        move || stop(),
+        || {
+            let _ = writeln!(
+                SpinnerSafeWriter,
+                "note: another cartog process is writing to this index; waiting up to {} min in total",
+                RAG_INDEX_LOCK_WAIT.as_secs() / 60
+            );
+        },
+    )?;
+    if let Err(e) = db.reconcile_embedding_fingerprint(&rag::fingerprint_of(provider)) {
+        // A Ctrl-C during its lock wait surfaces as SQLITE_BUSY, not the cancel error.
+        if cancel() {
+            return Ok(None);
+        }
+        return Err(e.context("failed to reconcile embedding fingerprint"));
+    }
+    Ok(Some(db))
+}
+
+/// Embed what needs it (everything with `force`). `None` means Ctrl-C.
+fn embed_symbols(
+    db: &cartog_db::Database,
+    provider: &mut dyn rag::provider::EmbeddingProvider,
+    force: bool,
+    cancel: &Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<Option<rag::indexer::RagIndexResult>> {
+    let spinner = Spinner::start("Embedding symbols").map(Arc::new);
+    let rag_cb = spinner_callback(&spinner, rag::indexer::ProgressUpdate::label);
+    let rag_cb_ref: Option<rag::indexer::ProgressCallback<'_>> =
+        rag_cb.as_ref().map(|f| f as &(dyn Fn(_) + Send + Sync));
+    let rag_cancel: rag::indexer::CancelProbe<'_> = &**cancel;
+    let embed_res =
+        rag::indexer::index_embeddings(db, provider, force, rag_cb_ref, Some(rag_cancel));
+    drop(rag_cb);
+    stop_spinner(spinner);
+    match embed_res {
+        Ok(r) => Ok(Some(r)),
+        // Flushed batches persist on an incremental run; a --force/upgrade run
+        // cleared up front, so re-run to rebuild. Either way, re-run to finish.
+        Err(e) if indexer::is_cancelled(&e) || cancel() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Semantic search over code symbols.
@@ -457,5 +530,26 @@ mod tests {
             !out.contains("Hint:"),
             "vec_count == 0 with a built index is legitimate, no hint expected; got:\n{out}"
         );
+    }
+
+    /// An unknown provider fails if it is ever built, so `Ok(None)` proves it was not.
+    #[test]
+    fn a_cancelled_run_never_loads_the_embedding_provider() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = rag::EmbeddingProviderConfig {
+            provider: "no-such-provider".into(),
+            ..Default::default()
+        };
+
+        let outcome = embed_after_index(
+            &dir.path().join("db.sqlite"),
+            dir.path(),
+            &config,
+            Arc::new(|| true),
+            true,
+            cartog_registry::DeclaredUpdate::Keep,
+        );
+
+        assert!(matches!(outcome, Ok(None)));
     }
 }

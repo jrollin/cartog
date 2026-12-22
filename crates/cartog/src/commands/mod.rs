@@ -21,12 +21,14 @@ mod test_support;
 
 pub use progress::SpinnerSafeWriter;
 /// What a run may learn about `[project]`, for the registry writers.
+pub(crate) use shared::launch_workspace_advice;
 pub use shared::ProjectSource;
 
 mod graph;
 mod index;
 mod manage;
 mod rag;
+mod rag_search_all;
 mod search;
 mod search_all;
 
@@ -36,6 +38,7 @@ pub use graph::{
 pub use index::cmd_index;
 pub use manage::{cmd_changes, cmd_map, cmd_pull, cmd_push, cmd_stats, cmd_watch};
 pub use rag::{cmd_context, cmd_rag_index, cmd_rag_search, cmd_rag_setup};
+pub use rag_search_all::cmd_rag_search_all;
 pub use search::cmd_search;
 pub use search_all::{cmd_search_all, FanoutFilter, OutputOpts};
 

@@ -122,13 +122,8 @@ pub(crate) fn store_parsed_file(
         db.delete_symbols_in_tx(&diff.removed)?;
         result.symbols_removed += diff.removed.len() as u32;
 
-        let mut changed: Vec<cartog_core::Symbol> = Vec::with_capacity(
-            diff.added.len() + diff.modified.len() + diff.children_changed.len(),
-        );
-        changed.extend(diff.added.iter().map(|&i| symbols[i].clone()));
-        changed.extend(diff.modified.iter().map(|&i| symbols[i].clone()));
-        changed.extend(diff.children_changed.iter().map(|&i| symbols[i].clone()));
-        db.insert_symbols_in_tx(&changed)?;
+        // Unchanged symbols too: an edit above one moves it without changing its hash.
+        db.insert_symbols_in_tx(symbols)?;
 
         // A modified symbol keeps its stable id, so its old embedding lingers
         // and `symbols_needing_embeddings` would skip it — drop the drifted
@@ -257,8 +252,17 @@ pub(crate) fn resolve_and_finalize(
         db.reset_unresolvable_for_names(&names)?;
     }
 
+    // A seeded copy carries another checkout's resolutions: judge them all again.
+    // With nothing dirty the tree matches the source, so its resolutions hold.
+    let seed_pending = db.get_metadata(cartog_db::RESOLVE_PENDING_KEY)?.is_some();
+    let reresolve = seed_pending && !dirty_files.is_empty();
+    if reresolve {
+        db.invalidate_edges_targeting(current_files)?;
+        db.reset_heuristic_resolutions()?;
+    }
+
     // Resolve edges — scoped to dirty files for incremental, global for force/first-index
-    if force || dirty_files.len() == current_files.len() {
+    if reresolve || force || dirty_files.len() == current_files.len() {
         result.edges_resolved = db.resolve_edges_in_tx()?;
         db.compute_in_degrees()?;
     } else if !dirty_files.is_empty() {
@@ -280,7 +284,8 @@ pub(crate) fn resolve_and_finalize(
     let lsp_ran;
     #[cfg(feature = "lsp")]
     {
-        lsp_ran = lsp && !dirty_files.is_empty();
+        // A seeded copy never had this checkout's LSP pass, whatever changed.
+        lsp_ran = lsp && (!dirty_files.is_empty() || seed_pending);
         if lsp_ran {
             // Watch (lsp=false) may have sealed edges at state=4; give LSP a shot.
             db.reopen_heuristic_exhausted()?;
@@ -330,6 +335,9 @@ pub(crate) fn resolve_and_finalize(
     // Record the redaction policy this index was built under so the next run
     // can detect a toggle and force a re-index.
     db.set_metadata("redact_secrets", &redact.enabled.to_string())?;
+    if seed_pending {
+        db.delete_metadata(cartog_db::RESOLVE_PENDING_KEY)?;
+    }
 
     Ok(())
 }

@@ -55,6 +55,7 @@ Edges that LSP classifies are persisted to `resolution_state` so future runs ski
 | `ProgressCallback` / `CancelProbe` | Type aliases (`Fn` trait-object references) for phase reporting and cooperative cancellation (transport-agnostic) |
 | `is_ignored_dirname()` | Check if a directory name should be skipped (`.git`, `node_modules`, `target`, etc.) |
 | `git_recently_changed_files()` | List files changed in the last N git commits |
+| `git_recently_changed_files_foreign()` | Same for another project's repository: runs none of its programs, leaves unstaged edits out |
 
 ## Crate dependencies
 

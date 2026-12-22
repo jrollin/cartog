@@ -229,6 +229,25 @@ always means the wrong root for that database, e.g. `cartog rag index --db
 silently delete the whole index, so cartog refuses. Re-run from the project
 root, or pass `--force` if you really do want to empty the index.
 
+### Line numbers are wrong for symbols that did not change
+
+Up to 0.38.0, an incremental index kept the old line numbers of unchanged symbols that had moved.
+An existing index corrects a file the next time that file changes. To correct everything now:
+
+```bash
+cartog index . --force --rag   # --force drops embeddings, --rag rebuilds them
+```
+
+Without embeddings, `cartog index . --force` is enough.
+
+### A new git worktree already has an index
+
+Expected. cartog copies the main checkout's index, then updates it. Until the first pass ends, MCP
+answers and CLI reads (on stderr) carry `this index was copied from the main checkout`. If the
+first index was interrupted, run `cartog index .` again. See
+[linked git worktrees](reference/config.md#linked-git-worktrees). To build from nothing, run
+`cartog index . --force`.
+
 ### `cartog watch` triggers repeated re-indexes during `git pull`
 
 The default debounce is 5 s, which should collapse most bulk operations into
@@ -263,6 +282,11 @@ a one-time full re-embed on your next `cartog rag index`. Force it immediately
 with `cartog rag index --force`.
 
 ## MCP server
+
+### A tool call fails with "unknown field"
+
+The server rejects arguments a tool does not declare. Remove the argument. If it is `project`, turn
+on cross-project access (below). If it is new, check the server's version.
 
 ### `MCP error -32000: Connection closed` when opening a second Claude Code window
 
@@ -305,14 +329,25 @@ from crashed peers disappear automatically, no manual action needed.
 
 ### `cartog_list_projects` / `cartog_search_all` are missing, or return `tool not found`
 
-Expected by default. The two cross-project tools are hidden unless the project
-opts in, because they surface the paths and README text of this machine's other
-indexed projects into the agent session. Enable them with `[mcp] federated =
-true` in `.cartog.toml` (the only route for the Claude Code plugin, whose
-`serve` arguments are fixed) or launch with `cartog serve --federated`, then
-restart the MCP client so it re-reads `tools/list`. The CLI `cartog search
---all` works regardless. See
+Expected by default. Choose how much to expose:
+
+| You want | Use |
+|----------|-----|
+| List and search other projects by symbol name | `[mcp] federated = true` in `.cartog.toml` |
+| Read their code too (`project`, `semantic: true`) | the Claude Code plugin's `federated` option in `/plugin`, or `cartog serve --federated` |
+
+A `.cartog.toml` also consents to indexing, so do not add one to a folder of repositories.
+
+Restart the MCP client so it reads `tools/list` again. The CLI `cartog search --all` works
+regardless. See
 [reference/mcp-tools.md](reference/mcp-tools.md#enabling-the-cross-project-tools).
+
+### `project` or `semantic: true` is refused although the tools are listed
+
+The server has names-only access, from `[mcp] federated = true` (no code, signatures or
+docstrings). A repository's file cannot grant
+access to other repositories' code. Turn on the plugin's `federated` option, or start
+`cartog serve --federated`.
 
 Run `cartog config` to see the resolved value. Two cases resolve it to `false`
 without failing: a **typo** in the key (`federatd = true`) is salvaged with a
@@ -511,6 +546,30 @@ It is now honored, and takes precedence over `provider`. On an older binary use
 
 ## Database
 
+### "this repository points cartog at ..., the index of another project"
+
+`[database] path` in `.cartog.toml`, or a `.cartog` symlink, leads to an index that belongs to
+another project. Using it would show that project's code here, and `cartog index` would overwrite it.
+
+- **You did not set this up:** remove the setting or the symlink. Be careful with a repository that
+  ships one.
+- **You share one index on purpose:** pass `--db <PATH>` or set `CARTOG_DB`.
+- **The index is yours:** the registry may hold an old root, written by cartog 0.38.0 `serve`.
+  Run `cartog projects forget <database path>`, then `cartog index .` in your project.
+
+The rules are in [reference/config.md](reference/config.md#another-projects-index-is-refused).
+
+### "`[database] path` in .cartog.toml is a `file:` URI"
+
+Write a plain file path instead, or pass `--db <PATH>`.
+
+### "Warning: WAL file is N MiB"
+
+The SQLite write-ahead log is over 256 MiB. It normally resets to 64 MiB or less. Another cartog
+process is likely holding a read open. Stop or restart long-running `cartog serve` processes. The
+next index pass resets the file. `cartog stats`, `cartog_stats` (`wal_bytes`) and `cartog doctor`
+report it.
+
 ### "database at `<path>` is corrupt or not a cartog database"
 
 The SQLite file is truncated or not a cartog DB (a stray `.cartog/db.sqlite`,
@@ -629,6 +688,12 @@ suggestions, or run `cartog search X` (fuzzy: prefix + substring) to find the
 exact name first. The MCP tools surface the same suggestion in their response.
 
 ## Project registry (`cartog projects`)
+
+### "this folder has no index of its own but holds N indexed project(s)"
+
+You are in a folder of repositories, not in one. Do not run `cartog init` there. Pass `project` to a
+tool, `cd` into a repository, or run `cartog search <query> --all --under .`. See
+[how-to/query-another-project.md](how-to/query-another-project.md#work-from-a-folder-of-repositories).
 
 ### `cartog projects list` says there is no registry
 

@@ -350,3 +350,51 @@ fn serve_with_unparseable_config_stays_degraded_and_creates_nothing() {
         "and must not invent the unreadable config's path either"
     );
 }
+
+/// A folder holding indexed projects must never be told to index itself.
+#[test]
+fn a_folder_of_indexed_projects_is_pointed_at_them_instead_of_init() {
+    let sb = Sandbox::new();
+    fs::remove_dir_all(sb.repo.path().join(".git")).unwrap();
+    let project = sb.repo.path().join("billing");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join(".git/HEAD"), "ref: x\n").unwrap();
+    fs::write(project.join("a.rs"), "fn billing() {}\n").unwrap();
+    let indexed = Command::new(cartog_bin())
+        .args(["index", "."])
+        .current_dir(&project)
+        .env("HOME", sb.home.path())
+        .env("XDG_CONFIG_HOME", sb.home.path().join(".config"))
+        .env("XDG_DATA_HOME", sb.home.path().join(".local/share"))
+        .env("XDG_STATE_HOME", sb.home.path().join(".local/state"))
+        .env("CARTOG_AUTO_INIT", "1")
+        .env_remove("CARTOG_REGISTRY")
+        .output()
+        .expect("failed to spawn cartog");
+    assert!(indexed.status.success(), "{}", stderr(&indexed));
+
+    for args in [
+        &["search", "billing"][..],
+        &["refs", "billing"],
+        &["map"],
+        &["stats"],
+        &["doctor"],
+        &["index", "."],
+    ] {
+        let out = sb.cmd_env(args, &[("CARTOG_REGISTRY", "")]);
+        let disabled = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            !disabled.contains("indexed project(s)"),
+            "{args:?}: a disabled registry means none: {disabled}"
+        );
+
+        let out = sb.cmd(args);
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            text.contains("holds 1 indexed project(s): billing"),
+            "{args:?}: {text}"
+        );
+        assert!(!text.contains("cartog init"), "{args:?}: {text}");
+    }
+    assert!(!sb.has(".cartog"), "nothing may be created in the folder");
+}

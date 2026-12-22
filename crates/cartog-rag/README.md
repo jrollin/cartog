@@ -64,6 +64,8 @@ The Ollama provider maps transport failures to actionable errors instead of raw 
 | `provider::EmbeddingProvider` | Trait for embedding backends |
 | `provider::RerankerProvider` | Trait for reranker backends |
 | `search::hybrid_search()` | Run the full hybrid search pipeline |
+| `search::hybrid_search_precomputed()` | Hybrid search with an already embedded query and no re-ranking; keyword-only without a vector |
+| `fanout` | Search several projects: embed the query once, search each database read-only, order the projects, never merge results |
 | `indexer::index_embeddings()` | Embed symbols and write vectors to DB. Optional `progress: Option<ProgressCallback>` fires per batch (`Preparing`, `Embedding{processed,total}`, `Storing`) and `cancel: Option<CancelProbe>` aborts cooperatively; pass `None` for no-op. |
 | `indexer::ProgressUpdate` / `indexer::ProgressCallback` / `indexer::CancelProbe` | Phase enum + `Fn` trait-object type aliases for in-flight reporting and cancellation (transport-agnostic) |
 | `setup::download_model()` | Download the embedding model (requires the `provider-local` feature) |

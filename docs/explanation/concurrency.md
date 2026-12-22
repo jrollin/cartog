@@ -100,7 +100,7 @@ roughly 30–50% on the inference pass.
 
 ## 4. MCP tool handlers, `tokio::task::spawn_blocking`
 
-**Where:** `crates/cartog-mcp/src/lib.rs` (all 17 tool handlers); runtime is
+**Where:** `crates/cartog-mcp/src/lib.rs` (all tool handlers); runtime is
 `tokio` with `rt-multi-thread`.
 
 **Usage.** `cartog serve` is an async MCP server over stdio. Every tool handler
@@ -114,6 +114,8 @@ them to the blocking pool keeps the runtime responsive so concurrent tool calls
 overlap.
 
 **Limitations.**
+- A call with `project` opens that project's database read-only for the call. It does not use the
+  server's connection.
 - The DB is a **single** `Arc<Mutex<Database>>` connection, not a pool, so
   concurrent tool calls serialize on DB access. This is fine because an MCP
   server backs one agent session (contention is negligible) but it means a

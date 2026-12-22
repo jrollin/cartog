@@ -19,6 +19,16 @@ impl Database {
             .context("Failed to query metadata")
     }
 
+    /// Remove a metadata row, if present.
+    ///
+    /// tx-safe: single statement — see [`Self::begin_indexing_tx`].
+    pub fn delete_metadata(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM metadata WHERE key = ?1", params![key])
+            .with_context(|| format!("Failed to delete metadata[{key}]"))?;
+        Ok(())
+    }
+
     /// Store a metadata key-value pair (upserts on conflict).
     ///
     /// tx-safe: single statement — see [`Self::begin_indexing_tx`].

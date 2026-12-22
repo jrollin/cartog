@@ -22,12 +22,21 @@
   "homepage": "https://www.cartog.dev",
   "repository": "https://github.com/jrollin/cartog",
   "skills": "./skills/",
+  "userConfig": {
+    "federated": {
+      "type": "boolean",
+      "title": "Cross-project tools",
+      "description": "Lets sessions search and read the code, names, paths and descriptions of OTHER repositories indexed on this machine.",
+      "default": false
+    }
+  },
   "mcpServers": {
     "cartog": {
       "command": "cartog",
       "args": ["serve", "--watch"],
       "env": {
-        "CLAUDE_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}"
+        "CLAUDE_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}",
+        "CARTOG_MCP_FEDERATED": "${user_config.federated}"
       }
     }
   },

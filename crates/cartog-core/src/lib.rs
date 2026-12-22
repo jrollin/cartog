@@ -443,6 +443,32 @@ fn escape_segment(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` with control characters (tab excepted) replaced, so a name or path
+/// taken from a repository cannot forge lines in plain-text output.
+#[must_use]
+pub fn printable(text: &str) -> Cow<'_, str> {
+    let forges = |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}');
+    if !text.contains(forges) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace(forges, "\u{FFFD}"))
+}
+
+/// `root` without the Windows `\\?\` prefix that `canonicalize` adds: external
+/// tools (git, Docker) refuse it. A verbatim UNC path becomes a plain UNC one.
+#[must_use]
+pub fn without_verbatim_prefix(root: &Path) -> String {
+    let s = root.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        // A degenerate `\\?\UNC\` must not collapse to a bare `\\`.
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(unc) if !unc.is_empty() => format!(r"\\{unc}"),
+            _ => rest.to_string(),
+        },
+        None => s.to_string(),
+    }
+}
+
 /// Build a stable symbol ID: `file_path:kind:qualified_name`
 ///
 /// The qualified name encodes the parent chain using `.` separators:
@@ -486,6 +512,33 @@ pub fn is_git_root(dir: &Path) -> bool {
     git.is_file() || git.join("HEAD").is_file()
 }
 
+/// The main checkout's root when `dir` is a linked git worktree.
+///
+/// `None` for a main checkout, a submodule, or a worktree of a bare repository.
+/// Also `None` unless the link is mutual: the gitdir sits in `<common>/worktrees/`
+/// and names this checkout's `.git`, which a `.git` file alone cannot forge.
+#[must_use]
+pub fn linked_worktree_main(dir: &Path) -> Option<std::path::PathBuf> {
+    let link = std::fs::read_to_string(dir.join(".git")).ok()?;
+    // Relative targets are relative to the file that names them; `join` keeps absolute ones.
+    let gitdir = dir
+        .join(link.strip_prefix("gitdir:")?.trim())
+        .canonicalize()
+        .ok()?;
+    // Only linked worktrees have `commondir`; a submodule's gitdir does not.
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = gitdir.join(common.trim()).canonicalize().ok()?;
+    if common.file_name()? != ".git" || gitdir.parent()? != common.join("worktrees") {
+        return None;
+    }
+    let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let back = gitdir.join(back.trim()).canonicalize().ok()?;
+    if back != dir.join(".git").canonicalize().ok()? {
+        return None;
+    }
+    Some(common.parent()?.to_path_buf())
+}
+
 /// Map file extension to language name.
 #[must_use]
 pub fn detect_language(path: &Path) -> Option<&'static str> {
@@ -521,6 +574,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn without_verbatim_prefix_strips_windows_verbatim_prefix() {
+        // canonicalize on Windows yields `\\?\C:\...`; Docker `-v` rejects the
+        // verbatim prefix, so it must be stripped before substitution.
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\C:\Users\me\proj")),
+            r"C:\Users\me\proj"
+        );
+        // Verbatim-UNC is restored to a plain UNC path, not left as `UNC\...`.
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\UNC\server\share\proj")),
+            r"\\server\share\proj"
+        );
+        // Unix paths (no prefix) pass through unchanged.
+        assert_eq!(
+            without_verbatim_prefix(Path::new("/home/me/proj")),
+            "/home/me/proj"
+        );
+    }
+
+    #[test]
+    fn printable_replaces_line_forging_characters_and_keeps_tabs() {
+        let got = printable("a\n  b\r\u{1b}[2J\u{2028}\tc");
+
+        assert_eq!(got, "a\u{FFFD}  b\u{FFFD}\u{FFFD}[2J\u{FFFD}\tc");
+    }
+
+    #[test]
     fn a_git_dir_needs_head_to_be_a_root_but_a_git_file_does_not() {
         let tmp = std::env::temp_dir().join(format!("cartog-core-gitroot-{}", std::process::id()));
         let (stray, repo, worktree) = (tmp.join("stray"), tmp.join("repo"), tmp.join("wt"));
@@ -538,6 +618,42 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
 
         assert_eq!(seen, [false, true, true]);
+    }
+
+    /// Lay out `<tmp>/<gitdir>` with an optional `commondir`, linked from `<tmp>/wt/.git`.
+    fn linked(tag: &str, gitdir: &str, commondir: Option<&str>) -> (std::path::PathBuf, bool) {
+        let tmp = std::env::temp_dir().join(format!("cartog-core-{tag}-{}", std::process::id()));
+        let (wt, git) = (tmp.join("wt"), tmp.join(gitdir));
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: ../{gitdir}\n")).unwrap();
+        let back = wt.join(".git").canonicalize().unwrap();
+        std::fs::write(git.join("gitdir"), format!("{}\n", back.display())).unwrap();
+        if let Some(common) = commondir {
+            std::fs::write(git.join("commondir"), format!("{common}\n")).unwrap();
+        }
+        let main = tmp.join("main").canonicalize().ok();
+        let found = linked_worktree_main(&wt) == main && main.is_some();
+        (tmp, found)
+    }
+
+    #[test]
+    fn linked_worktree_resolves_relative_gitdir_and_commondir() {
+        let (tmp, found) = linked("linked", "main/.git/worktrees/wt", Some("../.."));
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert!(found);
+    }
+
+    #[test]
+    fn submodule_and_bare_repo_worktree_have_no_main_checkout() {
+        let (sub, _) = linked("sub", "main/.git/modules/wt", None);
+        let (bare, _) = linked("bare", "repo.git/worktrees/wt", Some("../.."));
+
+        let seen = [&sub, &bare].map(|t| linked_worktree_main(&t.join("wt")));
+        std::fs::remove_dir_all(sub).unwrap();
+        std::fs::remove_dir_all(bare).unwrap();
+
+        assert_eq!(seen, [None, None]);
     }
 
     #[test]

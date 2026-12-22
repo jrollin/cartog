@@ -8,13 +8,18 @@
 #![doc = ""]
 #![doc = include_str!("../README.md")]
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rmcp::schemars;
 use rmcp::{
-    handler::server::{router::tool::ToolRouter, tool::schema_for_output},
+    handler::server::{
+        router::tool::ToolRouter,
+        tool::{schema_for_output, ToolCallContext},
+    },
     model::*,
+    service::{RequestContext, RoleServer},
     tool_handler,
     transport::stdio,
     ErrorData as McpError, ServerHandler, ServiceExt,
@@ -23,19 +28,24 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tracing::{debug, info};
 
+use cartog_core::printable;
 use cartog_db::{Database, DbError, PinnedAttach};
 use cartog_indexer as indexer;
 use cartog_rag as rag;
 use cartog_watch as watch;
 use cartog_watch::{StaleSnapshot, WatchConfig, WatchHandle};
 
+mod federation;
 mod lazy_provider;
 mod plugin_pin;
 pub use plugin_pin::{parse_plugin_pin, PluginPin};
 mod progress;
+mod project;
 mod tools;
 mod types;
 
+use federation::ENABLE_CODE_ACCESS;
+use project::{lock_db, Target, ToolScope};
 use types::*;
 
 #[cfg(test)]
@@ -675,6 +685,18 @@ fn parse_arm_output(output: &std::process::Output, plugin: bool) -> UpdateResult
     }
 }
 
+/// Trim `text` to at most `cap` bytes, on a char boundary.
+fn clamp_text(mut text: String, cap: usize) -> String {
+    if text.len() > cap {
+        let cut = (cap.saturating_sub(3)..=cap)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        text.truncate(cut);
+    }
+    text
+}
+
 /// Build a JSON text response with next-tool suggestions appended.
 ///
 /// `structured` is the object-shaped payload mirrored into `structuredContent`
@@ -691,13 +713,14 @@ fn parse_arm_output(output: &std::process::Output, plugin: bool) -> UpdateResult
 /// non-list tool that can't overflow passes `0`.
 fn tool_response(
     db: &Database,
+    empty_hint: &str,
     json: String,
     structured: Option<serde_json::Value>,
     tool: &str,
     omitted: usize,
     stale: Option<StaleSnapshot>,
 ) -> Result<CallToolResult, McpError> {
-    tool_response_named(db, json, structured, tool, omitted, None, stale)
+    tool_response_named(db, empty_hint, json, structured, tool, omitted, None, stale)
 }
 
 /// Build a staleness banner for `tool`, or `None` when nothing is stale or the
@@ -722,10 +745,24 @@ fn stale_banner(snapshot: Option<StaleSnapshot>, tool: &str) -> Option<String> {
     None
 }
 
+/// Warning while a copied main-checkout index awaits its first pass in this worktree.
+fn seed_banner(db: &Database) -> Option<String> {
+    // Best-effort: a failed lookup only loses the warning.
+    db.get_metadata(cartog_db::RESOLVE_PENDING_KEY)
+        .ok()
+        .flatten()?;
+    Some(format!("{SEED_BANNER} {SEED_FIX}\n\n"))
+}
+
+pub(crate) const SEED_BANNER: &str = "⚠️ This index was copied from the main checkout and is not \
+    yet updated for this worktree; results may describe the main checkout.";
+/// The fix for this server's own index; a foreign answer names its own.
+pub(crate) const SEED_FIX: &str = "Run cartog_index to update it.";
+
 /// Body of the trace hop with id `source_id` — the exact symbol on the path.
 /// Stored RAG content if present, else the source byte-slice read relative to
-/// `cwd`. `None` when neither is found.
-fn trace_hop_body(db: &Database, cwd: &Path, source_id: &str) -> Option<String> {
+/// the canonical `root`. `None` when neither is found.
+fn trace_hop_body(db: &Database, root: &Path, source_id: &str) -> Option<String> {
     if let Some((content, _)) = db.get_symbol_content(source_id).ok().flatten() {
         return Some(content);
     }
@@ -734,7 +771,9 @@ fn trace_hop_body(db: &Database, cwd: &Path, source_id: &str) -> Option<String> 
         .ok()?
         .into_iter()
         .next()?;
-    let src = std::fs::read_to_string(cwd.join(&sym.file_path)).ok()?;
+    // The path comes from the database, which may be another project's.
+    let path = validate_path_within_cwd_canonical(&sym.file_path, root).ok()?;
+    let src = std::fs::read_to_string(path).ok()?;
     let (mut start, mut end) = (sym.start_byte as usize, sym.end_byte as usize);
     if start >= end || end > src.len() {
         return None;
@@ -770,7 +809,7 @@ fn did_you_mean_suffix(name: &str, candidates: &[String]) -> Option<String> {
     Some(format!(
         "\n\nNo symbol named '{name}' had results. Did you mean: {}? \
          Use cartog_search to confirm the exact name.",
-        candidates.join(", ")
+        printable(&candidates.join(", "))
     ))
 }
 
@@ -778,8 +817,10 @@ fn did_you_mean_suffix(name: &str, candidates: &[String]) -> Option<String> {
 /// impact, hierarchy): when the result is an empty array and the index is not
 /// empty, appends a "did you mean" line listing similarly-named symbols so the
 /// agent can recover from a typo or partial name instead of seeing a bare `[]`.
+#[allow(clippy::too_many_arguments)] // one response envelope, each part owned by the caller
 fn tool_response_named(
     db: &Database,
+    empty_hint: &str,
     json: String,
     structured: Option<serde_json::Value>,
     tool: &str,
@@ -787,7 +828,9 @@ fn tool_response_named(
     queried_name: Option<&str>,
     stale: Option<StaleSnapshot>,
 ) -> Result<CallToolResult, McpError> {
-    let banner = stale_banner(stale, tool).unwrap_or_default();
+    let banner = seed_banner(db)
+        .or_else(|| stale_banner(stale, tool))
+        .unwrap_or_default();
     let is_empty = !db
         .has_indexed_files()
         .map_err(|e| mcp_err(format!("stats check failed: {e}")))?;
@@ -829,7 +872,7 @@ fn tool_response_named(
             hint = narrowing_hint_for(tool),
         ));
     } else if is_empty {
-        text.push_str("\n\n(Index is empty. Run cartog_index first to build the code graph.)");
+        text.push_str(&format!("\n\n({empty_hint})"));
     } else if let Some(hint) = suggestions_for(tool) {
         text.push_str("\n\n");
         text.push_str(hint);
@@ -842,14 +885,7 @@ fn tool_response_named(
     // and a 256-byte notice, but appended suffixes (suggestions, hints) aren't
     // individually counted. Trim to a char boundary so `text.len()` is provably
     // ≤ the cap no matter which suffixes fired.
-    let cap = mcp_max_bytes();
-    if text.len() > cap {
-        let cut = (cap.saturating_sub(3)..=cap)
-            .rev()
-            .find(|&i| text.is_char_boundary(i))
-            .unwrap_or(0);
-        text.truncate(cut);
-    }
+    let text = clamp_text(text, mcp_max_bytes());
     Ok(success_result(text, structured))
 }
 
@@ -867,7 +903,7 @@ pub struct CartogServer {
     tool_router: ToolRouter<Self>,
     /// Whether the two cross-project tools are exposed. Drives the entry-point
     /// list in `get_info`, which must never name a tool this instance hides.
-    federated: bool,
+    federated: Federation,
     /// The Claude Code plugin's pinned version, when this server was launched
     /// by the plugin. Drives `cartog_update`'s `--to` and the drift sentence in
     /// `get_info` / `cartog_stats`. `None` for manual MCP wiring.
@@ -936,6 +972,13 @@ pub struct CartogServer {
     ///
     /// Empty for an in-memory database (a degraded server or a test).
     db_path: Arc<Path>,
+    /// Registry file the `project` argument reads; `None` is the machine's default.
+    registry: Option<Arc<Path>>,
+    /// Folders of the indexed projects under a launch folder that has no index;
+    /// empty otherwise. See [`detect_workspace`](Self::detect_workspace).
+    workspace: Arc<[String]>,
+    /// Latched once the launch folder has an index, which ends the workspace case.
+    workspace_indexed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Role of this MCP server instance under single-writer election.
@@ -1174,8 +1217,8 @@ impl CartogServer {
         #[cfg(not(feature = "lsp"))]
         let _ = lsp_overrides;
         Ok(Self {
-            tool_router: Self::tool_router_for(false),
-            federated: false,
+            tool_router: Self::tool_router_for(Federation::Off),
+            federated: Federation::Off,
             plugin_pin: None,
             db: Arc::new(Mutex::new(db)),
             embedding_provider: Arc::new(Mutex::new(provider)),
@@ -1195,6 +1238,9 @@ impl CartogServer {
             walk_filter: Arc::new(filter),
             degraded,
             db_path: Arc::from(db_path),
+            registry: None,
+            workspace: Arc::from([]),
+            workspace_indexed: Arc::default(),
         })
     }
 
@@ -1290,6 +1336,85 @@ impl CartogServer {
         self.degraded
     }
 
+    /// Note the indexed projects under an unindexed, non-git launch folder, so no
+    /// message tells the agent to index them all into one graph.
+    ///
+    /// Reads the registry only when this index is empty and no config file opts
+    /// the folder in.
+    #[must_use]
+    pub fn detect_workspace(mut self) -> Self {
+        let empty = self
+            .db
+            .lock()
+            .is_ok_and(|db| matches!(db.has_indexed_files(), Ok(false)));
+        let opted_in = self.cwd.join(".cartog.toml").is_file();
+        if empty && !opted_in && !cartog_core::is_git_root(&self.cwd) {
+            let listing = cartog_registry::list_projects(cartog_db::CURRENT_SCHEMA_VERSION);
+            self.workspace = cartog_registry::projects_under(&listing, &self.cwd).into();
+        }
+        self
+    }
+
+    /// The indexed projects under the launch folder, while it has no index of its own.
+    fn workspace_folders(&self) -> &[String] {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.workspace.is_empty() {
+            // An index pass holds the lock: keep the last answer, don't block the runtime.
+            if let Ok(db) = self.db.try_lock() {
+                if matches!(db.has_indexed_files(), Ok(true)) {
+                    self.workspace_indexed.store(true, Relaxed);
+                }
+            }
+        }
+        if self.workspace_indexed.load(Relaxed) {
+            &[]
+        } else {
+            &self.workspace
+        }
+    }
+
+    /// What to say when this folder holds indexed projects but no index of its own.
+    fn workspace_advice(&self) -> Option<String> {
+        let folders = self.workspace_folders();
+        if folders.is_empty() {
+            return None;
+        }
+        let reach = match self.federated {
+            Federation::Full => "Pass `project` (a folder or name) to the cartog tools, or search \
+                                 them all with cartog_search_all."
+                .to_string(),
+            Federation::Names => format!(
+                "Search them by symbol name with cartog_search_all, or in a shell `cd` into one. \
+                 To read their code from here, {ENABLE_CODE_ACCESS}."
+            ),
+            Federation::Off => format!(
+                "To reach them, {ENABLE_CODE_ACCESS}, or in a shell `cd` into one, or run \
+                 `cartog search <query> --all --under .`."
+            ),
+        };
+        Some(format!(
+            "This folder has no index of its own but holds {n} indexed project(s): {names}. Do \
+             not run cartog init or cartog index here. {reach}",
+            n = folders.len(),
+            names = printable(&cartog_registry::name_some(folders, folders.len(), 5)),
+        ))
+    }
+
+    /// Why a read came back from an empty index, matching what `cartog_index` would do.
+    fn empty_index_hint(&self) -> Cow<'static, str> {
+        if let Some(advice) = self.workspace_advice() {
+            return Cow::Owned(advice);
+        }
+        if self.is_degraded() {
+            return Cow::Borrowed(
+                "No index yet: this project has no usable .cartog.toml, so cartog did not \
+                 create one. Run `cartog init` to opt in, or set CARTOG_AUTO_INIT=1. If a \
+                 .cartog.toml does exist, check stderr for the config error it reported.",
+            );
+        }
+        Cow::Borrowed("Index is empty. Run cartog_index first to build the code graph.")
+    }
+
     /// If we started degraded (no `.cartog.toml`, no index, no
     /// `CARTOG_AUTO_INIT`), return an `McpError` telling the user to opt in.
     /// A tool call is **not** approval — distinct from the read-only-secondary
@@ -1297,6 +1422,9 @@ impl CartogServer {
     /// when the server has a real index and the write should proceed.
     fn refuse_if_degraded(&self, tool: &str) -> Option<McpError> {
         if self.is_degraded() {
+            if let Some(advice) = self.workspace_advice() {
+                return Some(mcp_err(format!("`{tool}` is unavailable. {advice}")));
+            }
             // Deliberately does not claim the config is *absent*: a present but
             // rejected `.cartog.toml` also lands here (cartog won't guess a
             // `[database] path` it couldn't read), and telling a user they have
@@ -1353,36 +1481,70 @@ impl CartogServer {
             + Self::search_all_router()
     }
 
-    /// The full router minus the cross-project tools when `federated` is off.
-    fn tool_router_for(federated: bool) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+    /// Capture what one read call needs, then answer it from the `project` it
+    /// names (this server's own when `None`), off the async runtime.
+    async fn on_target<F>(
+        &self,
+        project: Option<String>,
+        answer: F,
+    ) -> Result<CallToolResult, McpError>
+    where
+        F: FnOnce(&mut Target) -> Result<CallToolResult, McpError> + Send + 'static,
+    {
+        let scope = ToolScope {
+            db: Arc::clone(&self.db),
+            cwd: Arc::clone(&self.cwd),
+            db_path: Arc::clone(&self.db_path),
+            federated: self.federated,
+            degraded: self.is_degraded(),
+            workspace: !self.workspace_folders().is_empty(),
+            registry: self.registry.clone(),
+            stale: self.stale_snapshot(),
+            empty_hint: self.empty_index_hint(),
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut target = scope.resolve(project.as_deref())?;
+            let result = answer(&mut target)?;
+            Ok(target.label(result))
+        })
+        .await
+        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
+    }
+
+    /// The full router, minus the cross-project tools and arguments when
+    /// `federated` is off.
+    fn tool_router_for(
+        federated: Federation,
+    ) -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         let mut router = Self::tool_router();
-        if !federated {
+        if !federated.lists_projects() {
             for name in FEDERATED_TOOLS {
                 router.remove_route(name);
             }
         }
+        project::apply_to_router(&mut router, federated);
         router
     }
 
-    /// Expose (or hide) the two cross-project tools, `cartog_list_projects` and
-    /// `cartog_search_all`.
+    /// Expose (or hide) cross-project access: `cartog_list_projects`,
+    /// `cartog_search_all` and the `project` argument of the read tools.
     ///
     /// Off by default: they are the only tools that read other repositories'
     /// paths and README text into this session, so surfacing them is a
-    /// per-project (`[mcp] federated = true`) or per-launch (`--federated`)
-    /// decision, never a side effect of construction. The instructions string
+    /// per-project (`[mcp] federated = true`, names only) or per-user
+    /// (`--federated`, the plugin option) decision, never a side effect of construction. The instructions string
     /// follows the same switch, so an agent is never pointed at a tool it
     /// cannot call.
     #[must_use]
-    pub fn with_federated(mut self, federated: bool) -> Self {
+    pub fn with_federated(mut self, federated: Federation) -> Self {
         self.tool_router = Self::tool_router_for(federated);
         self.federated = federated;
         self
     }
 
-    /// Whether the cross-project tools are exposed on this instance.
+    /// What this instance exposes of other projects.
     #[must_use]
-    pub fn is_federated(&self) -> bool {
+    pub fn federation(&self) -> Federation {
         self.federated
     }
 
@@ -1426,8 +1588,25 @@ impl CartogServer {
 /// The tools hidden unless [`CartogServer::with_federated`] enables them.
 pub const FEDERATED_TOOLS: [&str; 2] = ["cartog_list_projects", "cartog_search_all"];
 
+/// Keys some clients add to every call. All other unknown arguments are still refused.
+const CLIENT_INJECTED_ARGS: [&str; 2] = ["_meta", "random_string"];
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CartogServer {
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if let Some(arguments) = request.arguments.as_mut() {
+            for key in CLIENT_INJECTED_ARGS {
+                arguments.remove(key);
+            }
+        }
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("cartog", env!("CARGO_PKG_VERSION")))
@@ -1437,13 +1616,47 @@ impl ServerHandler for CartogServer {
 }
 
 impl CartogServer {
+    /// The one sentence steering an agent launched in a folder of indexed projects.
+    fn workspace_instruction(&self) -> String {
+        let folders = self.workspace_folders();
+        if folders.is_empty() {
+            return String::new();
+        }
+        let reach = match self.federated {
+            Federation::Full => {
+                "the `project` argument (a folder or name) of the cartog tools, or \
+                                 cartog_search_all"
+                    .to_string()
+            }
+            Federation::Names => {
+                "cartog_search_all (symbol names only), or `cartog search <query> \
+                                  --all --under .` in a shell"
+                    .to_string()
+            }
+            Federation::Off => format!(
+                "`cartog search <query> --all --under .` in a shell, or, for cross-project tools, \
+                 {ENABLE_CODE_ACCESS}"
+            ),
+        };
+        format!(
+            " These tools have no index for the launch folder; {n} indexed project(s) live under \
+             it: reach them with {reach}.",
+            n = folders.len(),
+        )
+    }
+
     /// Server instructions, naming only entry points this instance exposes.
     fn instructions(&self) -> String {
-        let federated_entry = if self.federated {
-            ", cartog_list_projects (for a question about a DIFFERENT repository on this \
-             machine — it returns each project's db_path to pass as --db)"
-        } else {
-            ""
+        let federated_entry = match self.federated {
+            Federation::Full => {
+                ", cartog_list_projects (for a question about a DIFFERENT repository on this \
+                 machine — then pass its name or root as `project` to the other cartog tools)"
+            }
+            Federation::Names => {
+                ", cartog_list_projects (for a question about a DIFFERENT repository on this \
+                 machine — it returns each project's db_path to pass as --db)"
+            }
+            Federation::Off => "",
         };
         format!(
             "cartog is a code graph indexer with hybrid keyword + semantic search. \
@@ -1454,11 +1667,14 @@ impl CartogServer {
              {federated_entry}. \
              Languages: Python, TypeScript/JavaScript, Rust, Go, Ruby, Java, PHP, Dart, Swift, Kotlin, C, C++, C#, Vue, Svelte, Astro, Markdown. \
              Frameworks: React, Vue, Svelte, Astro — JSX/SFC component-usage edges.\
-             {drift}",
+             {workspace}{drift}",
+            workspace = self.workspace_instruction(),
             drift = self.drift_instruction(),
         )
     }
 }
+
+pub use federation::Federation;
 
 mod single_writer;
 pub use single_writer::{

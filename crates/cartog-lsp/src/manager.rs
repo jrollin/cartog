@@ -185,7 +185,8 @@ impl LspManager {
                 format!("[lsp.{language}] override requires a known cartog language")
             })?;
 
-        let root = root_for_substitution(&self.root);
+        // Docker `-v` mounts reject the Windows verbatim prefix.
+        let root = cartog_core::without_verbatim_prefix(&self.root);
         let expanded: Vec<String> = argv.iter().map(|a| expand_root(a, &root)).collect();
 
         let child = Command::new(&expanded[0])
@@ -537,24 +538,6 @@ fn initialize_params(root_uri: &str, process_id: Option<u32>) -> Value {
     })
 }
 
-/// Project-root string for `${ROOT}` substitution. Strips the Windows verbatim
-/// `\\?\` prefix that `canonicalize` adds: external tools (Docker `-v` mounts)
-/// reject it, and it never appears in the `file://` URIs cartog exchanges. The
-/// verbatim-UNC form `\\?\UNC\server\share` is restored to a plain UNC path
-/// `\\server\share` rather than left as the malformed `UNC\server\share`.
-fn root_for_substitution(root: &Path) -> String {
-    let s = root.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        // Restore plain UNC (`\\server\share`) only when there's a body after
-        // `UNC\` — guard against a degenerate `\\?\UNC\` collapsing to a bare `\\`.
-        Some(rest) => match rest.strip_prefix(r"UNC\") {
-            Some(unc) if !unc.is_empty() => format!(r"\\{unc}"),
-            _ => rest.to_string(),
-        },
-        None => s.to_string(),
-    }
-}
-
 fn path_to_uri(path: &Path) -> String {
     url::Url::from_file_path(path)
         .map(|u| u.to_string())
@@ -805,26 +788,6 @@ mod tests {
         );
         assert_eq!(expand_root("--stdio", "/home/me/proj"), "--stdio");
         assert_eq!(expand_root("${ROOT}", "/r"), "/r");
-    }
-
-    #[test]
-    fn root_for_substitution_strips_windows_verbatim_prefix() {
-        // canonicalize on Windows yields `\\?\C:\...`; Docker `-v` rejects the
-        // verbatim prefix, so it must be stripped before substitution.
-        assert_eq!(
-            root_for_substitution(Path::new(r"\\?\C:\Users\me\proj")),
-            r"C:\Users\me\proj"
-        );
-        // Verbatim-UNC is restored to a plain UNC path, not left as `UNC\...`.
-        assert_eq!(
-            root_for_substitution(Path::new(r"\\?\UNC\server\share\proj")),
-            r"\\server\share\proj"
-        );
-        // Unix paths (no prefix) pass through unchanged.
-        assert_eq!(
-            root_for_substitution(Path::new("/home/me/proj")),
-            "/home/me/proj"
-        );
     }
 
     #[test]

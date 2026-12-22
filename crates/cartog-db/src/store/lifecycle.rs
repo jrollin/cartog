@@ -428,12 +428,23 @@ impl Database {
             .context("failed to install the write-lock busy handler")
     }
 
+    /// Size of the `-wal` file, from file metadata only. 0 for an in-memory
+    /// database or when there is no WAL file.
+    #[must_use]
+    pub fn wal_size_bytes(&self) -> u64 {
+        self.conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::metadata(format!("{p}-wal")).ok())
+            .map_or(0, |m| m.len())
+    }
+
     /// Fold the WAL back into the database and reset it to 0 bytes.
     ///
     /// Automatic checkpoints leave the WAL file at its peak size until a later
     /// write resets it, and a long-lived `serve` keeps it open, so call this
     /// after a write pass. Best effort: it runs on its own connection, waits
-    /// at most [`CHECKPOINT_BUSY_TIMEOUT_MS`] for readers (a TRUNCATE
+    /// at most `CHECKPOINT_BUSY_TIMEOUT_MS` for readers (a TRUNCATE
     /// checkpoint blocks new writers meanwhile), then leaves the rest to the
     /// next pass. No-op on an in-memory database.
     pub fn checkpoint_truncate(&self) {

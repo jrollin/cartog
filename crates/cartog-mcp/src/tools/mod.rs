@@ -4,6 +4,7 @@
 mod graph;
 mod index;
 mod rag;
+mod search_semantic;
 
 // Private like its siblings in a normal build. Widened only under `cfg(test)`,
 // where `tests/update.rs` drives the pure `installed_exe` path mapping directly:

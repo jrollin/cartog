@@ -4,11 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::progress::{install_cancel_probe, spinner_callback, stop_spinner, Spinner};
 use super::shared::open_db_create;
 use cartog_indexer as indexer;
+use cartog_rag as rag;
 
 /// Live serve peer to defer the LSP pass to, or `None` to run LSP locally.
 ///
@@ -42,6 +43,8 @@ pub fn cmd_index(
     lsp_overrides: &std::collections::HashMap<String, Vec<String>>,
     filter: &indexer::WalkFilter,
     project: super::shared::ProjectSource<'_>,
+    seeded_from: Option<&Path>,
+    embed: Option<&rag::EmbeddingProviderConfig>,
 ) -> Result<()> {
     let root = Path::new(path);
     let db = open_db_create(db_path, embedding_dim)?;
@@ -58,14 +61,14 @@ pub fn cmd_index(
 
     // Ctrl-C → cancel probe, so the indexer (esp. the slow LSP phase) stops
     // cooperatively instead of being hard-killed mid-write.
-    let cancel = install_cancel_probe();
+    let cancel: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(install_cancel_probe());
 
     // Stderr-only; `Spinner::start` self-gates (TTY or CARTOG_PROGRESS), so --json stdout stays clean.
     let spinner = Spinner::start("Indexing").map(Arc::new);
     let cb = spinner_callback(&spinner, indexer::ProgressUpdate::label);
     let cb_ref: Option<indexer::ProgressCallback<'_>> =
         cb.as_ref().map(|f| f as &(dyn Fn(_) + Send + Sync));
-    let cancel_ref: indexer::CancelProbe<'_> = &cancel;
+    let cancel_ref: indexer::CancelProbe<'_> = &*cancel;
     let result = indexer::index_directory(
         &db,
         root,
@@ -90,6 +93,7 @@ pub fn cmd_index(
         }
         Err(e) => return Err(e),
     };
+    result.seeded_from = seeded_from.map(|p| p.display().to_string());
     // On a no-op run LSP wouldn't have run anyway — only report a real deferral.
     result.lsp_deferred_to_peer = deferred_peer.is_some() && result.dirty_files > 0;
 
@@ -132,7 +136,8 @@ pub fn cmd_index(
     // knew the declared values, so overwriting them would let one parse error
     // erase them.
     let declared = super::shared::declared_update_for(project, root);
-    let changed = result.files_indexed > 0 || result.files_removed > 0;
+    // A seeded index is new to the registry even when the pass found nothing to change.
+    let changed = result.files_indexed > 0 || result.files_removed > 0 || seeded_from.is_some();
     if changed {
         crate::registry_hook::record_indexed(&db, db_path, root, declared);
     } else if matches!(db.is_empty(), Ok(false)) {
@@ -143,20 +148,66 @@ pub fn cmd_index(
     // are all zero, so the standard "0 symbols, 0 edges" line reads like a
     // failure. Report DB state instead — "up to date" when the index has
     // content, or "no indexable files" for an empty/unsupported tree.
-    if !json && result.files_indexed == 0 && result.files_removed == 0 {
+    let noop_line = if !json && result.files_indexed == 0 && result.files_removed == 0 {
         let s = db.stats()?;
-        if s.num_symbols == 0 {
-            println!("No indexable files found under '{path}'.");
+        Some(if s.num_symbols == 0 {
+            format!("No indexable files found under '{path}'.\n")
         } else {
-            println!(
-                "Index up to date ({} files, {} symbols unchanged)",
+            format!(
+                "Index up to date ({} files, {} symbols unchanged)\n",
                 s.num_files, s.num_symbols
-            );
-        }
-        return Ok(());
-    }
+            )
+        })
+    } else {
+        None
+    };
+    let render = |r: &indexer::IndexResult| {
+        noop_line
+            .clone()
+            .unwrap_or_else(|| indexer::render_index_summary(r))
+    };
 
-    super::shared::output(&result, json, None, indexer::render_index_summary)
+    let Some(provider_config) = embed else {
+        return super::shared::output(&result, json, None, render);
+    };
+    drop(db);
+    // Printed before embedding, so a slow or failed embed still reports the graph pass.
+    if !json {
+        super::shared::output(&result, json, None, render)?;
+    }
+    let embedded = super::rag::embed_after_index(
+        db_path,
+        root,
+        provider_config,
+        cancel,
+        json,
+        super::shared::declared_update_for(project, root),
+    )
+    .context(
+        "the graph index was saved, but embedding failed; \
+         fix the cause, then run `cartog rag index`",
+    )?;
+    if json {
+        let report = IndexReport {
+            index: &result,
+            rag: embedded.as_ref(),
+        };
+        return super::shared::output(&report, json, None, |_| String::new());
+    }
+    match &embedded {
+        Some(r) => super::shared::output(r, json, None, super::rag::render_embed_summary),
+        None => Ok(()),
+    }
+}
+
+/// `cartog index --rag --json`: the index fields stay top-level, plus `rag`.
+#[derive(serde::Serialize)]
+struct IndexReport<'a> {
+    #[serde(flatten)]
+    index: &'a indexer::IndexResult,
+    /// Absent when embedding was cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rag: Option<&'a rag::indexer::RagIndexResult>,
 }
 
 #[cfg(test)]

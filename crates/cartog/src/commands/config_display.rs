@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::config::{CartogConfig, McpConfig};
+use crate::config::{federated_from_env, resolve_federated, CartogConfig, McpConfig};
+use cartog_mcp::Federation;
 
 /// Display the current configuration with default-value indicators.
 pub fn cmd_config(
@@ -14,6 +15,7 @@ pub fn cmd_config(
     config_rejected: bool,
     db_path: &Path,
     json: bool,
+    federated_env: Option<&str>,
 ) -> Result<()> {
     // When the config file was found but rejected at parse time, `config`
     // is the empty default — displaying it as the active config would
@@ -63,6 +65,8 @@ pub fn cmd_config(
         mcp: McpDisplay {
             federated: config.mcp.as_ref().is_some_and(McpConfig::federated),
             is_default: config.mcp.as_ref().and_then(|m| m.federated).is_none(),
+            env_enabled: federated_from_env(federated_env),
+            access: resolve_federated(false, federated_env, config),
         },
         embedding: EmbeddingDisplay {
             provider: ValueDisplay {
@@ -231,11 +235,32 @@ fn format_config_human(d: &ConfigDisplay) -> String {
     let federated_note = if d.mcp.is_default { " (default)" } else { "" };
     writeln!(
         out,
-        "  federated:         {}{federated_note}  # cross-project MCP tools; \
-         `cartog serve --federated` also enables them",
+        "  federated:         {}{federated_note}  # cross-project MCP tools",
         d.mcp.federated
     )
     .unwrap();
+    let access = match d.mcp.access {
+        Federation::Off => "off (this project only)",
+        Federation::Names => "names (project list and symbol search by name, no code)",
+        Federation::Full => "full (other projects' code)",
+    };
+    writeln!(out, "                     access: {access}").unwrap();
+    if d.mcp.env_enabled {
+        let effect = if d.mcp.access == Federation::Full {
+            "enabled by CARTOG_MCP_FEDERATED"
+        } else {
+            "CARTOG_MCP_FEDERATED is overridden by federated = false"
+        };
+        writeln!(out, "                     {effect}").unwrap();
+    }
+    if d.mcp.access != Federation::Full {
+        writeln!(
+            out,
+            "                     for other projects' code: the cartog plugin's \"federated\" \
+             option or `cartog serve --federated`"
+        )
+        .unwrap();
+    }
 
     writeln!(out, "\n[embedding]").unwrap();
     writeln!(
@@ -342,8 +367,8 @@ struct ConfigDisplay {
     security: SecurityDisplay,
 }
 
-/// `[mcp]` state. Shown because `federated` is a privacy switch with two
-/// independent sources (the flag and the config key), and a rejected or
+/// `[mcp]` state. Shown because `federated` is a privacy switch with three
+/// independent sources (flag, environment, config key), and a rejected or
 /// salvaged config silently resolves it to `false` — so "why are the
 /// cross-project tools missing?" needs an answer the CLI can give.
 #[derive(Serialize)]
@@ -353,6 +378,11 @@ struct McpDisplay {
     /// half only, which is the half a user cannot otherwise inspect.
     federated: bool,
     is_default: bool,
+    /// `CARTOG_MCP_FEDERATED` is set to a true value.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    env_enabled: bool,
+    /// What `serve` would expose without `--federated`.
+    access: Federation,
 }
 
 #[derive(Serialize)]
@@ -433,6 +463,8 @@ mod tests {
             mcp: McpDisplay {
                 federated: false,
                 is_default: true,
+                env_enabled: false,
+                access: Federation::Off,
             },
             embedding: EmbeddingDisplay {
                 provider: ValueDisplay {
@@ -553,6 +585,8 @@ mod tests {
         d.mcp = McpDisplay {
             federated: true,
             is_default: false,
+            env_enabled: false,
+            access: Federation::Names,
         };
         let out = format_config_human(&d);
         assert!(
@@ -563,6 +597,29 @@ mod tests {
             !out.contains("federated:         true (default)"),
             "an explicitly-set federated must not be labelled default: {out}"
         );
+    }
+
+    #[test]
+    fn mcp_section_names_the_env_var_that_enables_federated() {
+        let mut d = default_config_display();
+        assert!(!format_config_human(&d).contains("CARTOG_MCP_FEDERATED"));
+
+        d.mcp.env_enabled = true;
+        d.mcp.access = Federation::Full;
+
+        assert!(format_config_human(&d).contains("enabled by CARTOG_MCP_FEDERATED"));
+    }
+
+    #[test]
+    fn mcp_section_states_the_access_and_how_to_get_code() {
+        let mut d = default_config_display();
+        d.mcp.federated = true;
+        d.mcp.access = Federation::Names;
+
+        let out = format_config_human(&d);
+
+        assert!(out.contains("access: names"), "{out}");
+        assert!(out.contains("cartog serve --federated"), "{out}");
     }
 
     #[test]

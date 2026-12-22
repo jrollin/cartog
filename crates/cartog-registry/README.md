@@ -51,6 +51,7 @@ record_project(&facts)     record a project after an index pass commits
 list_projects(schema_ver)  every registered project, with staleness markers
 forget_project_at(..)      drop one row; never touches the project's index
 prune_projects_at(..)      drop rows whose database file is gone
+projects_under(&l, dir)    folders of the indexed projects under a folder with no index
 ```
 
   It stores paths, counts, languages, a description and the embedding
@@ -81,6 +82,10 @@ let facts = ProjectFacts {
     ..ProjectFacts::identity_only(&db_path, &root)
 };
 ```
+
+  A writer that knows the database but not the project (`serve` or `pull` under
+  `--db`) starts from `ProjectFacts::inferred_root(&db_path)`, which never
+  replaces a root already recorded.
 
   A writer with no config in scope (`serve` startup, the watcher) leaves
   `declared` at its default `DeclaredUpdate::Keep`, which never touches those

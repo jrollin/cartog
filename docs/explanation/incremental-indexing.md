@@ -76,6 +76,9 @@ This matters for edge resolution and centrality: rewriting a parent every time a
 
 Implementation: `crates/cartog-indexer/src/lib.rs` (`compute_merkle_hashes`, `merkle_diff`).
 
+Every parsed symbol of a changed file is rewritten, including unchanged ones. An edit above a
+symbol moves it without changing its hash, so its line numbers must still be updated.
+
 ## 6. Why no directory layer?
 
 Cursor's "Secure Codebase Indexing" article describes a Merkle tree at the file/directory level that prunes whole subtrees of the walk before reading any file. This was investigated for cartog and rejected. The reasoning is worth recording so the same idea doesn't get re-proposed.
@@ -106,7 +109,15 @@ Column-level schema, the `resolution_state` lifecycle, and additional tables (RA
 - **Force re-index.** `cartog index --force` bypasses Layers 1 and 2 entirely; Layer 3 still applies because every parsed symbol goes through Merkle diff regardless.
 - **Phase 3 atomicity.** All DB writes during a single `index_directory` run participate in one outer transaction opened via `Database::begin_indexing_tx`. A panic, error, or hard process exit before commit rolls every write back, the index is never observed in a half-updated state where, for example, symbols have been re-inserted but the matching `files` row is stale. Helper methods come in two flavors: the public form (which opens its own transaction, used by callers who want a single-shot write) and an `_in_tx` variant (used by the indexer under `begin_indexing_tx`).
 
-## 9. Not pursued
+## 9. Seeded worktree indexes
+
+A new index in a linked git worktree starts as a `VACUUM INTO` copy of the main checkout's index.
+The copy drops `last_commit`, so content hashes (layer 2) decide what changed. It is marked so the
+first pass with a changed file resolves all heuristic edges again. LSP results are kept. The first
+`cartog index` runs its LSP pass even when no file changed. See
+[linked git worktrees](../reference/config.md#linked-git-worktrees).
+
+## 10. Not pursued
 
 - Cross-user or cross-machine shared cache.
 - Branch-aware caching (per-branch rollup snapshots).

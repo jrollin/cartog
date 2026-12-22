@@ -182,7 +182,7 @@ cartog index .          <span class="comment"># 6. re-index after changes</span>
             <tr><td><code>[lsp]</code></td><td><code>max_concurrent_servers</code> = auto; <code>[lsp.&lt;lang&gt;]</code> unset (server from <code>PATH</code>)</td><td>capping concurrent LSP servers, or a custom/Dockerized server, see <a href="#config-lsp">LSP Server Overrides</a></td></tr>
             <tr><td><code>[index]</code></td><td><code>exclude = []</code>, <code>respect_gitignore = true</code>, <code>jobs = 0</code> (auto)</td><td>excluding extra paths, indexing git-ignored files, or capping parse threads, see <a href="#config-index">Index Filtering</a></td></tr>
             <tr><td><code>[project]</code></td><td>unset, name defaults to the root dir name, no description</td><td>naming the project and giving agents a description to route on, see <a href="#config-project">Project Identity</a></td></tr>
-            <tr><td><code>[mcp]</code></td><td><code>federated = false</code></td><td>exposing the 2 cross-project MCP tools to agents, see <a href="#config-mcp">Cross-project tools</a></td></tr>
+            <tr><td><code>[mcp]</code></td><td><code>federated = false</code></td><td>list and search other projects by symbol name, see <a href="#config-mcp">Cross-project tools</a></td></tr>
           </tbody>
         </table>
         <p>Example, override just the DB path and switch to Ollama, leaving everything else at its default:</p>
@@ -192,7 +192,7 @@ path = "~/.local/share/cartog/myproject.db"
 
 [embedding]
 provider = "ollama"              <span class="comment"># default is "local"</span></pre>
-        <p>Database path resolution priority: <code>--db</code> flag / <code>CARTOG_DB</code> env > <code>.cartog.toml</code> > git root auto-detection > cwd fallback.</p>
+        <p>Database path resolution priority: <code>--db</code> flag / <code>CARTOG_DB</code> env > <code>.cartog.toml</code> > git root auto-detection > cwd fallback. A <code>[database] path</code> or <code>.cartog</code> symlink that leads to another project's index is refused, as is a <code>file:</code> URI; use <code>--db</code> or <code>CARTOG_DB</code> to share one on purpose. An index at a custom location is recognised only through the project registry, and this check is not a complete boundary against a hostile repository (<a href="https://github.com/jrollin/cartog/blob/main/docs/reference/config.md#another-projects-index-is-refused">rules and limits</a>).</p>
 
         <h3 id="config-env">Environment variables</h3>
         <p>Runtime overrides (per-machine / per-invocation), in addition to <code>.cartog.toml</code>:</p>
@@ -202,6 +202,7 @@ provider = "ollama"              <span class="comment"># default is "local"</spa
           </thead>
           <tbody>
             <tr><td><code>CARTOG_DB</code></td><td>auto-detect</td><td>Database path (same as <code>--db</code>).</td></tr>
+            <tr><td><code>CARTOG_MCP_FEDERATED</code></td><td>unset</td><td><code>1</code>/<code>true</code> gives <code>cartog serve</code> full cross-project access, unless the config says <code>[mcp] federated = false</code>. The Claude Code plugin sets it from its <code>federated</code> option.</td></tr>
             <tr><td><code>CARTOG_AUTO_INIT</code></td><td>unset</td><td>Opt a config-less project into indexing. Any non-empty value lets <code>cartog index</code> / <code>rag index</code> / <code>watch</code> create a <code>.cartog/</code> with defaults: <strong>no <code>.cartog.toml</code> is written</strong>. Unset, with no config and no existing index, those write paths refuse and <code>cartog serve</code> starts degraded (see <a href="#config-consent">the consent gate</a>).</td></tr>
             <tr><td><code>CARTOG_JOBS</code></td><td>CPU count</td><td>Parse worker pool size for <code>cartog index</code> (clamped <code>1..=64</code>). Overrides <code>[index] jobs</code>; the <code>--jobs</code> flag overrides it.</td></tr>
             <tr><td><code>CARTOG_LSP_MAX_SERVERS</code></td><td><code>min(langs, 4)</code></td><td>Max concurrent LSP servers in the indexer's edge pass. Overrides <code>[lsp] max_concurrent_servers</code>; <code>1</code> forces serial.</td></tr>
@@ -286,7 +287,7 @@ url        = "s3://my-team-bucket/cartog/main"
 # description = "Invoice generation and payment reconciliation."
 
 [mcp]
-federated = false                <span class="comment"># DEFAULT — cross-project MCP tools hidden; true exposes them</span></pre>
+federated = false                <span class="comment"># DEFAULT — off; true lists and searches other projects by name</span></pre>
         </details>
 
         <h2 id="config-providers">Embedding Providers</h2>
@@ -552,10 +553,24 @@ description = "Invoice generation and payment reconciliation."  <span class="com
         <p>Only config-aware writers refresh the registry from this section: <code>cartog index</code>, <code>cartog rag index</code>, and <code>cartog pull</code>. <code>cartog serve</code> startup and the watcher have no config in scope and leave the registry's stored name and description untouched, so a README or config edit shows up after the next <code>cartog index</code> even a no-op incremental one.</p>
 
         <h2 id="config-mcp">Cross-project tools</h2>
-        <p>Controls what <code>cartog serve</code> exposes; nothing in <code>[mcp]</code> changes how the repo is indexed or queried. <code>cartog_list_projects</code> and <code>cartog_search_all</code> are the only MCP tools that read <em>other</em> repositories' paths and README text into the agent session, so they are <strong>hidden by default</strong> not listed, not callable, and a project opts in:</p>
+        <p>Off by default. Access to other repositories has two levels. Nothing here changes how a repo is indexed.</p>
+        <table>
+          <thead><tr><th>Source</th><th>What the agent gets</th></tr></thead>
+          <tbody>
+            <tr><td><code>[mcp] federated = true</code></td><td><code>cartog_list_projects</code> and <code>cartog_search_all</code> by symbol name. No code, signatures or docstrings.</td></tr>
+            <tr><td>Claude Code plugin's <code>federated</code> option, <code>cartog serve --federated</code>, or <code>CARTOG_MCP_FEDERATED=1</code></td><td>Also <code>semantic: true</code> and a <code>project</code> argument on the read tools, which read <em>other</em> repositories' code.</td></tr>
+          </tbody>
+        </table>
         <pre>[mcp]
-federated = true                 <span class="comment"># expose cartog_list_projects + cartog_search_all (default: false)</span></pre>
-        <p><code>cartog serve --federated</code> turns them on for one launch or one client config; either source is sufficient, and an explicit <code>false</code> here does not veto the flag. There is no environment variable, this is a per-project privacy decision, not a per-machine knob. The Claude Code plugin cannot change its <code>serve</code> arguments, so plugin users opt in here. The CLI <code>cartog search --all</code> is unaffected: it is explicit per invocation. Restart the MCP client after changing the setting so it re-reads the tool list.</p>
+federated = true                 <span class="comment"># names only (default: false)</span></pre>
+        <p>A repository's <code>.cartog.toml</code> can never grant access to other repositories' code. An explicit <code>federated = false</code> overrides the environment variable, not the flag. A <code>.cartog.toml</code> also consents to indexing: in a folder of repositories, use the plugin option or the flag. The CLI <code>cartog search --all</code> needs none of this. Restart the MCP client after a change.</p>
+        <h3 id="mcp-project">Querying another project</h3>
+        <p>Read tools accept <code>project</code>: a name, a path inside the project, or a <code>db_path</code>/<code>id</code> from <code>cartog_list_projects</code>. The other index is opened read-only. The answer starts with a <code>Project ...</code> line and its file paths are relative to that root. A project embedded with another model is searched by keyword only. <code>cartog_changes</code> on another project leaves out unstaged edits, since reading them would run its git filters.</p>
+        <pre>cartog_search &#123; "query": "CreateOrder", "project": "orders" &#125;</pre>
+        <p>In a folder that is not a git repository but holds indexed projects, cartog lists them and does not ask you to index the folder.</p>
+
+        <h2 id="worktrees">Linked git worktrees</h2>
+        <p>A new index in a linked worktree is copied from the main checkout's index, then updated. It applies to <code>index</code> and <code>rag index</code> without <code>--force</code>, <code>watch</code> and <code>serve --watch</code>, on the default database path, when the worktree has consent (a <code>.cartog.toml</code> or <code>CARTOG_AUTO_INIT</code>). With redaction on, an unredacted source is not copied. cartog prints <code>note: seeded from ...</code>. Until the first pass ends, MCP answers and CLI reads warn that the index is the main checkout's copy.</p>
 
         <!-- ── Semantic Search ───────────────────── -->
 
@@ -613,11 +628,11 @@ cartog rag search "deployment architecture" --kind document</pre>
         <pre>cartog serve                  <span class="comment"># MCP server only</span>
 cartog serve --watch          <span class="comment"># + watcher; auto-embeds if the repo already has embeddings</span>
 cartog serve --watch --rag    <span class="comment"># force auto-embed even on a not-yet-embedded repo</span>
-cartog serve --federated      <span class="comment"># also expose the 2 cross-project tools (off by default)</span></pre>
+cartog serve --federated      <span class="comment"># also expose cross-project access (off by default)</span></pre>
         <p>Most users never run <code>cartog serve</code> by hand: <a href="#mcp-quickstart"><code>cartog ide</code></a> writes it into your editor's MCP config and the editor spawns it on demand. Run it directly only when wiring a client cartog doesn't know about, or to debug the JSON-RPC stream.</p>
 
         <h3 id="mcp-tools">The 16 tools (+2 opt-in)</h3>
-        <p>13 are read-only (safe to run without an approval prompt); 2 mutate the index and 1 arms a deferred self-update. Each ships with a description telling the agent <em>when</em> to reach for it. Two more read-only tools, <code>cartog_list_projects</code> and <code>cartog_search_all</code>, are <strong>hidden by default</strong>: they surface the paths and descriptions of this machine's <em>other</em> indexed projects, so a project opts in with <code>[mcp] federated = true</code> (or <code>cartog serve --federated</code>), see <a href="#config-mcp">Cross-project tools</a>.</p>
+        <p>13 are read-only (safe to run without an approval prompt); 2 mutate the index and 1 arms a deferred self-update. Each ships with a description telling the agent <em>when</em> to reach for it. Two more read-only tools, <code>cartog_list_projects</code> and <code>cartog_search_all</code>, are <strong>hidden by default</strong>: they surface the paths and descriptions of this machine's <em>other</em> indexed projects, so you opt in, see <a href="#config-mcp">Cross-project tools</a>. Opting in also adds the <code>project</code> argument. Tools reject arguments they do not declare. Claude Code loads <code>cartog_context</code>, <code>cartog_search</code>, <code>cartog_refs</code> and <code>cartog_search_all</code> upfront and defers the rest.</p>
         <table>
           <thead>
             <tr><th>Tool</th><th>Kind</th><th>Description</th></tr>
@@ -639,7 +654,7 @@ cartog serve --federated      <span class="comment"># also expose the 2 cross-pr
             <tr><td><code>cartog_rag_index</code></td><td>write</td><td>Build embedding index</td></tr>
             <tr><td><code>cartog_rag_search</code></td><td>read</td><td>Semantic search</td></tr>
             <tr><td><code>cartog_list_projects</code></td><td>read · opt-in</td><td>The other cartog-indexed projects on this machine, each with its <code>db_path</code> and description</td></tr>
-            <tr><td><code>cartog_search_all</code></td><td>read · opt-in</td><td>Find a symbol by name across the <em>other</em> indexed projects, grouped per project (filters: <code>under</code>, <code>lang</code>, <code>max_projects</code>)</td></tr>
+            <tr><td><code>cartog_search_all</code></td><td>read · opt-in</td><td>Search the <em>other</em> indexed projects by symbol name, or by meaning with <code>semantic: true</code>, grouped per project (filters: <code>under</code>, <code>lang</code>, <code>max_projects</code>)</td></tr>
             <tr><td><code>cartog_update</code></td><td>write</td><td>Arm a deferred self-update (defaults to the plugin's pinned version when launched by the plugin). Only the plugin's hooks apply it; for other clients <code>apply</code> is <code>manual</code> and the result gives the user a <code>cartog self update --force</code> command to run</td></tr>
           </tbody>
         </table>
@@ -959,6 +974,7 @@ cartog install cursor kiro --rules   <span class="comment"># named agents</span>
         <pre>cartog index .              <span class="comment"># index current directory</span>
 cartog index src/           <span class="comment"># index a subdirectory</span>
 cartog index . --force      <span class="comment"># full re-index</span>
+cartog index . --rag        <span class="comment"># then embed what lacks an embedding</span>
 cartog index . --no-lsp     <span class="comment"># heuristic-only (~1-4s)</span></pre>
         <p class="example-label">Example output</p>
         <pre class="example-output">Indexed 70 files (0 skipped, 0 removed)
@@ -968,6 +984,8 @@ cartog index . --no-lsp     <span class="comment"># heuristic-only (~1-4s)</span
         <p>When a <code>cartog serve</code> for the same database is running (e.g. an active agent session's MCP server), <code>cartog index</code> skips its own LSP pass (avoiding the language-server cold start) and defers resolution to the peer's warm servers, which catch up on the server's next <code>cartog_index</code> call. A <code>note:</code> on stderr names the peer (<code>lsp_deferred_to_peer: true</code> under <code>--json</code>); a first-ever index never defers, and <code>--force</code> always runs LSP locally.</p>
         <p>Files in unsupported languages are reported, not silently dropped: on a mixed repo the summary adds a line like <code>12 files in unsupported languages not indexed (8 .scala, 4 .ex)</code> (also as <code>files_unsupported</code> / <code>unsupported_by_ext</code> under <code>--json</code>).</p>
         <p><code>cartog index</code> does not embed. On a repo that has embeddings, it drops the embedding of every symbol whose body changed, so those symbols have no vector until the next <a href="#rag-index"><code>cartog rag index</code></a> or a <code>serve --watch</code> / <code>watch</code> embed pass. After editing code, <code>cartog rag index</code> alone updates both the graph and the embeddings. Off a TTY (scripts, CI, captured output) <code>cartog index</code> prints no progress; set <code>CARTOG_PROGRESS=1</code> for a plain line on each phase change and every 5 s while a phase runs, with the current counters (a phase shorter than the 200 ms poll can go unprinted).</p>
+
+        <p><code>--rag</code> embeds every symbol without an embedding after the graph pass, with no second pass. With <code>--force</code> all symbols are embedded again. <code>--json</code> adds a <code>rag</code> object. If embedding fails, cartog exits non-zero with the graph already saved: fix the cause, then run <code>cartog rag index</code>. If the provider answers but refuses every symbol left, cartog warns and exits 0.</p>
 
         <h2 id="cmd-search"><code>cartog search &lt;query&gt;</code></h2>
         <p>Find symbols by partial name. Results ranked: exact match → prefix → substring.</p>
@@ -990,7 +1008,7 @@ document  Validate           README.md:8</pre>
         <pre>cartog search CreateOrder --all                        <span class="comment"># every eligible project</span>
 cartog search Invoice --all --under ~/work             <span class="comment"># only that subtree</span>
 cartog search Invoice --all --under ~/work --lang ruby <span class="comment"># and only Ruby projects</span>
-cartog search Widget --all --max-projects 25           <span class="comment"># raise the project cap</span></pre>
+cartog search Widget --all --max-projects 25           <span class="comment"># search at most 25 projects</span></pre>
         <p class="example-label">Example output</p>
         <pre class="example-output">3 matches for 'CreateOrder' across 2 of 7 projects:
 
@@ -1003,8 +1021,10 @@ api-gateway (/home/u/work/api-gateway)
   CreateOrderInput            src/graphql/order.ts:18
   --db /home/u/work/api-gateway/.cartog/db.sqlite</pre>
         <p><strong>Fan-out, not consolidation.</strong> Each candidate database is opened <strong>read-only</strong> and queried on its own, and results stay grouped under the project they came from. Consequently: <strong>ranking is within a project only</strong> (<code>in_degree</code> centrality is per-graph, so a flat cross-project ordering cannot be justified without a ranking benchmark that does not exist), <strong>nothing is merged</strong> (a combined database is a deliberate non-goal, so every hit is read live from the project that owns it), and <strong>nothing is written</strong> (a registry row grants discovery, not write access).</p>
-        <p><code>--limit</code> applies <strong>per project</strong>, so output is bounded by <code>limit x max-projects</code>. <code>--max-projects</code> (default 10, clamped to 1..=50) caps how many databases are opened, most-symbols-first; when the cap elides candidates the output says so. A project that cannot be read is listed with the <strong>reason</strong> (a schema drift, a corrupt file and a permission error need different fixes) rather than silently skipped, including when <em>nothing</em> could be read, in which case the output says the search could not run rather than reporting a no-match that would read as "the symbol is not there". <code>--under</code> accepts <code>~</code> and <code>~/path</code> a bare <code>~</code> is your home directory, while <code>~user</code> is left as written rather than guessing another account's home, and composes with <code>--lang</code> as an AND. <code>--file</code> is <strong>not</strong> combinable with <code>--all</code>: a path in one project means nothing in another, so cartog rejects the pair rather than silently ignoring the filter.</p>
-        <p>There is no <code>--all</code> for semantic search: vectors from projects embedded with different providers, models, or dimensions live in different spaces, so merging their scores would be meaningless.</p>
+        <p><code>--limit</code> applies <strong>per project</strong>, so output is bounded by <code>limit x queried projects</code>. Every eligible project is queried, most symbols first. <code>--max-projects</code> is an optional cap (minimum 1, no maximum); the output names what it skipped. A project that cannot be read is listed with the <strong>reason</strong> (a schema drift, a corrupt file and a permission error need different fixes) rather than silently skipped, including when <em>nothing</em> could be read, in which case the output says the search could not run rather than reporting a no-match that would read as "the symbol is not there". <code>--under</code> accepts <code>~</code> and <code>~/path</code> a bare <code>~</code> is your home directory, while <code>~user</code> is left as written rather than guessing another account's home, and composes with <code>--lang</code> as an AND. <code>--file</code> is <strong>not</strong> combinable with <code>--all</code>: a path in one project means nothing in another, so cartog rejects the pair rather than silently ignoring the filter.</p>
+        <h3 id="rag-search-all"><code>cartog rag search --all</code>: by meaning</h3>
+        <pre>cartog rag search "retry a failed payment" --all --under ~/work</pre>
+        <p>Every eligible project is searched and the best 10 with a match are shown, grouped per project, 3 results each by default (<code>--limit</code>). Projects are ordered by closest vector match, keyword-only ones last, which is a heuristic. A project with no embeddings or another embedding model is matched by keyword only. The re-ranker is not used.</p>
 
         <h2 id="cmd-outline"><code>cartog outline &lt;file&gt;</code></h2>
         <p>Show all symbols in a file with types, signatures, and line ranges. Use this instead of reading a file when you need structure.</p>
@@ -1122,7 +1142,7 @@ get_logger       L7</pre>
     auth_service_py --> User["User (L6)"]</pre>
 
         <h2 id="cmd-stats"><code>cartog stats [--savings]</code></h2>
-        <p>Summary of the index, file count, symbol count, edge resolution rate. On an unindexed repo all counts are <code>0</code> and the output ends with a hint to run <code>cartog index .</code>. Pass <code>--savings</code> to show per-tool query counts and estimated tokens saved instead (or use the <a href="#cmd-savings"><code>cartog savings</code></a> alias).</p>
+        <p>Summary of the index, file count, symbol count, edge resolution rate. When the WAL file is over 256 MiB, the output starts with a warning (<code>wal_bytes</code> in <code>--json</code> and <code>cartog_stats</code>; <code>cartog doctor</code> warns too). On an unindexed repo all counts are <code>0</code> and the output ends with a hint to run <code>cartog index .</code>. Pass <code>--savings</code> to show per-tool query counts and estimated tokens saved instead (or use the <a href="#cmd-savings"><code>cartog savings</code></a> alias).</p>
         <pre>cartog stats
 cartog stats --savings</pre>
         <p class="example-label">Example output</p>
@@ -1555,6 +1575,9 @@ cartog --tokens 200 outline src/db.rs</pre>
             <tr><td><code>cartog projects list</code> shows no registry</td><td>Nothing indexed on this machine yet, or <code>CARTOG_REGISTRY</code> is empty (disabled) / relative (refused). <code>cartog doctor</code> prints the resolved path.</td></tr>
             <tr><td>A project is listed <code>missing</code></td><td>Its database file is gone. <code>cartog projects prune</code> drops those rows (<code>--dry-run</code> previews); an index that still exists is never touched.</td></tr>
             <tr><td>A project's description is missing or stale</td><td>Missing: add <code>[project] description</code> or a README opening paragraph, then <code>cartog index</code>. Stale: only <code>index</code>/<code>rag index</code>/<code>pull</code> refresh it: <code>serve</code> startup and the watcher leave it untouched.</td></tr>
+            <tr><td>Wrong line numbers on unchanged symbols</td><td>Fixed for files changed from now on. <code>cartog index . --force --rag</code> corrects an older index at once (<code>--force</code> drops embeddings, <code>--rag</code> rebuilds them).</td></tr>
+            <tr><td><code>Warning: WAL file is N MiB</code></td><td>Another cartog process is holding a read open. Restart long-running <code>cartog serve</code> processes; the next index pass resets the file.</td></tr>
+            <tr><td>"no index of its own but holds N indexed project(s)"</td><td>You are in a folder of repositories. Do not index it. Use <code>project</code>, <code>cd</code> into one, or <code>cartog search &lt;query&gt; --all --under .</code></td></tr>
             <tr><td>Anything else</td><td>Run <code>cartog doctor</code> it checks git, config, database, and model status.</td></tr>
           </tbody>
         </table>

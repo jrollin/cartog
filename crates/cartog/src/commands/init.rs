@@ -28,9 +28,10 @@ const TOML_TEMPLATE: &str = r##"# .cartog.toml — project-level configuration f
 # With no description here, cartog falls back to the first paragraph of README.md.
 
 # [mcp]
-# What `cartog serve` exposes. `federated` adds the two cross-project tools
-# (cartog_list_projects, cartog_search_all), which show agents the paths and
-# descriptions of this machine's OTHER indexed projects. Off by default.
+# What `cartog serve` exposes. `federated = true` adds cartog_list_projects and
+# cartog_search_all (symbol names only) over this machine's OTHER indexed
+# projects. Off by default. Reading their code needs `cartog serve --federated`
+# or the Claude Code plugin option; `false` here overrides the plugin option.
 # federated = false
 
 # [database]

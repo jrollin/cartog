@@ -85,6 +85,7 @@ async fn outline_lists_symbols_in_file() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_outline(Parameters(OutlineParams {
+            project: None,
             file: "lib.py".to_string(),
         }))
         .await
@@ -105,6 +106,7 @@ async fn outline_unknown_file_returns_empty_array() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_outline(Parameters(OutlineParams {
+            project: None,
             file: "nonexistent.py".to_string(),
         }))
         .await
@@ -121,6 +123,7 @@ async fn refs_finds_callers_of_helper() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_refs(Parameters(RefsParams {
+            project: None,
             name: "helper".to_string(),
             kind: None,
         }))
@@ -135,6 +138,7 @@ async fn refs_rejects_invalid_edge_kind() {
     let (_dir, server) = indexed_server();
     let err = server
         .cartog_refs(Parameters(RefsParams {
+            project: None,
             name: "helper".to_string(),
             kind: Some("bogus".to_string()),
         }))
@@ -153,6 +157,7 @@ async fn refs_unknown_name_suggests_near_matches() {
     // "helpe" is one char off "helper" — should trigger did-you-mean.
     let result = server
         .cartog_refs(Parameters(RefsParams {
+            project: None,
             name: "helpe".to_string(),
             kind: None,
         }))
@@ -180,6 +185,7 @@ async fn callees_traces_calls_from_main() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_callees(Parameters(CalleesParams {
+            project: None,
             name: "main".to_string(),
         }))
         .await
@@ -196,6 +202,7 @@ async fn impact_clamps_depth_and_returns_array() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_impact(Parameters(ImpactParams {
+            project: None,
             name: "helper".to_string(),
             depth: Some(999), // clamped to MAX_IMPACT_DEPTH internally
         }))
@@ -213,6 +220,7 @@ async fn trace_finds_path_from_speak_to_helper() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_trace(Parameters(TraceParams {
+            project: None,
             from: "speak".to_string(),
             to: "helper".to_string(),
             depth: Some(8),
@@ -229,6 +237,7 @@ async fn trace_reports_no_path_when_unreachable() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_trace(Parameters(TraceParams {
+            project: None,
             from: "helper".to_string(),
             to: "speak".to_string(),
             depth: Some(8),
@@ -258,6 +267,7 @@ async fn trace_hop_includes_body_when_content_indexed() {
     }
     let result = server
         .cartog_trace(Parameters(TraceParams {
+            project: None,
             from: "speak".to_string(),
             to: "helper".to_string(),
             depth: Some(8),
@@ -276,6 +286,7 @@ async fn context_bundles_relevant_symbols_for_a_task() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_context(Parameters(ContextParams {
+            project: None,
             task: "speak".to_string(),
             tokens: Some(6000),
         }))
@@ -299,6 +310,7 @@ async fn rag_search_prepends_banner_when_embeddings_pending() {
 
     let result = server
         .cartog_rag_search(Parameters(RagSearchParams {
+            project: None,
             query: "helper".to_string(),
             kind: None,
             limit: Some(5),
@@ -322,6 +334,7 @@ async fn no_banner_without_active_watcher() {
 
     let result = server
         .cartog_rag_search(Parameters(RagSearchParams {
+            project: None,
             query: "helper".to_string(),
             kind: None,
             limit: Some(5),
@@ -336,6 +349,7 @@ async fn context_rejects_empty_task() {
     let (_dir, server) = indexed_server();
     let err = server
         .cartog_context(Parameters(ContextParams {
+            project: None,
             task: String::new(),
             tokens: None,
         }))
@@ -353,6 +367,7 @@ async fn hierarchy_reports_dog_extends_animal() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_hierarchy(Parameters(HierarchyParams {
+            project: None,
             name: "Dog".to_string(),
         }))
         .await
@@ -369,6 +384,7 @@ async fn deps_lists_file_imports() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_deps(Parameters(DepsParams {
+            project: None,
             file: "lib.py".to_string(),
         }))
         .await
@@ -385,6 +401,7 @@ async fn search_finds_symbol_by_partial_name() {
     let (_dir, server) = indexed_server();
     let result = server
         .cartog_search(Parameters(SearchParams {
+            project: None,
             query: "Anim".to_string(),
             kind: None,
             file: None,
@@ -404,6 +421,7 @@ async fn search_rejects_empty_query() {
     let (_dir, server) = indexed_server();
     let err = server
         .cartog_search(Parameters(SearchParams {
+            project: None,
             query: String::new(),
             kind: None,
             file: None,
@@ -423,6 +441,7 @@ async fn search_rejects_invalid_kind() {
     let (_dir, server) = indexed_server();
     let err = server
         .cartog_search(Parameters(SearchParams {
+            project: None,
             query: "Animal".to_string(),
             kind: Some("nonsense".to_string()),
             file: None,
@@ -440,7 +459,10 @@ async fn search_rejects_invalid_kind() {
 #[tokio::test]
 async fn stats_reports_role_and_symbol_count() {
     let (_dir, server) = indexed_server();
-    let result = server.cartog_stats().await.expect("stats succeeds");
+    let result = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
     let text = result_text(&result);
     let value: serde_json::Value = serde_json::from_str(&text).expect("stats is JSON");
     assert_eq!(
@@ -457,7 +479,10 @@ async fn stats_reports_role_and_symbol_count() {
 async fn map_returns_files_and_top_symbols() {
     let (_dir, server) = indexed_server();
     let result = server
-        .cartog_map(Parameters(MapParams { limit: Some(10) }))
+        .cartog_map(Parameters(MapParams {
+            project: None,
+            limit: Some(10),
+        }))
         .await
         .expect("map succeeds");
     let text = result_text(&result);
@@ -495,6 +520,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_outline",
         &server
             .cartog_outline(Parameters(OutlineParams {
+                project: None,
                 file: "lib.py".to_string(),
             }))
             .await
@@ -504,6 +530,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_refs",
         &server
             .cartog_refs(Parameters(RefsParams {
+                project: None,
                 name: "helper".to_string(),
                 kind: None,
             }))
@@ -514,6 +541,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_callees",
         &server
             .cartog_callees(Parameters(CalleesParams {
+                project: None,
                 name: "main".to_string(),
             }))
             .await
@@ -523,6 +551,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_impact",
         &server
             .cartog_impact(Parameters(ImpactParams {
+                project: None,
                 name: "helper".to_string(),
                 depth: None,
             }))
@@ -533,6 +562,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_trace",
         &server
             .cartog_trace(Parameters(TraceParams {
+                project: None,
                 from: "speak".to_string(),
                 to: "helper".to_string(),
                 depth: None,
@@ -544,6 +574,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_hierarchy",
         &server
             .cartog_hierarchy(Parameters(HierarchyParams {
+                project: None,
                 name: "Dog".to_string(),
             }))
             .await
@@ -553,6 +584,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_deps",
         &server
             .cartog_deps(Parameters(DepsParams {
+                project: None,
                 file: "lib.py".to_string(),
             }))
             .await
@@ -562,6 +594,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_search",
         &server
             .cartog_search(Parameters(SearchParams {
+                project: None,
                 query: "Animal".to_string(),
                 kind: None,
                 file: None,
@@ -573,7 +606,10 @@ async fn every_read_tool_returns_structured_content() {
     assert_object_structured(
         "cartog_map",
         &server
-            .cartog_map(Parameters(MapParams { limit: Some(10) }))
+            .cartog_map(Parameters(MapParams {
+                project: None,
+                limit: Some(10),
+            }))
             .await
             .expect("map"),
     );
@@ -581,17 +617,25 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_changes",
         &server
             .cartog_changes(Parameters(ChangesParams {
+                project: None,
                 commits: None,
                 kind: None,
             }))
             .await
             .expect("changes"),
     );
-    assert_object_structured("cartog_stats", &server.cartog_stats().await.expect("stats"));
+    assert_object_structured(
+        "cartog_stats",
+        &server
+            .cartog_stats(Parameters(StatsParams::default()))
+            .await
+            .expect("stats"),
+    );
     assert_object_structured(
         "cartog_rag_search",
         &server
             .cartog_rag_search(Parameters(RagSearchParams {
+                project: None,
                 query: "helper".to_string(),
                 kind: None,
                 limit: Some(5),
@@ -603,6 +647,7 @@ async fn every_read_tool_returns_structured_content() {
         "cartog_context",
         &server
             .cartog_context(Parameters(ContextParams {
+                project: None,
                 task: "speak".to_string(),
                 tokens: Some(6000),
             }))
@@ -616,6 +661,7 @@ async fn read_tools_count_toward_query_log() {
     let (_dir, server) = indexed_server();
     let _ = server
         .cartog_search(Parameters(SearchParams {
+            project: None,
             query: "helper".to_string(),
             kind: None,
             file: None,
@@ -623,10 +669,48 @@ async fn read_tools_count_toward_query_log() {
         }))
         .await
         .expect("search succeeds");
-    let result = server.cartog_stats().await.expect("stats succeeds");
+    let result = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
     let value: serde_json::Value =
         serde_json::from_str(&result_text(&result)).expect("stats is JSON");
     // stats itself plus the prior search both log; the field exists once
     // any read tool has run against a populated index.
     assert!(value.get("num_symbols").is_some(), "stats shape is intact");
+}
+
+#[tokio::test]
+async fn stats_warns_about_an_oversized_wal() {
+    let (dir, server) = indexed_server();
+    // Sparse: a long length without the disk use.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("cartog.db-wal"))
+        .expect("the open server keeps a WAL file")
+        .set_len(cartog_db::WAL_WARN_BYTES + 1)
+        .unwrap();
+
+    let result = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
+
+    let text = result_text(&result);
+    assert!(text.starts_with("warning: WAL file is 256 MiB"), "{text}");
+    let structured = result.structured_content.expect("structured");
+    assert_eq!(structured["wal_bytes"], cartog_db::WAL_WARN_BYTES + 1);
+}
+
+#[tokio::test]
+async fn stats_omits_wal_bytes_for_a_normal_wal() {
+    let (_dir, server) = indexed_server();
+
+    let result = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats succeeds");
+
+    let structured = result.structured_content.expect("structured");
+    assert!(structured.get("wal_bytes").is_none(), "{structured}");
 }

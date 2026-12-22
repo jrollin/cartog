@@ -107,6 +107,9 @@ Combines keyword (BM25/FTS5) and vector similarity search, merged via RRF, then 
 
 Available `--kind` values: `function`, `class`, `method`, `variable`, `import`, `interface`, `enum`, `enum-member`, `type-alias`, `trait`, `module`, `document`, `macro`, `component`, `all`.
 
+Add `--all` to search the machine's other indexed projects instead, grouped per project. See
+[reference/cli.md](reference/cli.md#cartog-rag-search-query---all).
+
 ## Claude Plugin
 
 cartog is available as a [Claude Code plugin](https://docs.anthropic.com/en/docs/claude-code), the recommended way to install for Claude Code users. Plugins bundle skills, scripts, and MCP server configuration into a single installable package.
@@ -415,19 +418,23 @@ claude --agent refactoring-scout
 
 ## Multiple Projects
 
-cartog indexes one project per database. When a question spans two repositories, you do not
-need a merged index, you need the other project's database path:
+cartog indexes one project per database. You do not need a merged index to ask about a second
+repository:
 
 ```bash
-cartog projects list                 # every indexed project on this machine
-cartog search Foo --db /path/to/other/.cartog/db.sqlite
+cartog projects list                      # every indexed project on this machine
+cartog search Foo --db ~/work/orders/.cartog/db.sqlite
+cartog search Foo --all                   # every other project, by symbol name
+cartog rag search "retry a payment" --all # every other project, by meaning
 ```
 
-Every index, `rag index`, `pull`, watcher re-index, and `serve` startup registers its project,
-so there is nothing to enable. Each entry carries a one-line description, from `.cartog.toml`'s
-`[project] description`, or the target repo's `README.md`, so an agent can route by intent, not
-just by name. Agents get the same rows from the `cartog_list_projects` MCP tool once a project opts in with `[mcp] federated = true` (or `cartog serve --federated`); the cross-project tools are hidden by default. Full
-walkthrough: **[how-to/query-another-project.md](how-to/query-another-project.md)**.
+Every index, `rag index`, `pull`, watcher re-index and `serve` startup registers its project. Each
+entry carries a one-line description, from `[project] description` or `README.md`.
+
+An agent passes `project` to the read tools, after you opt in: the Claude Code plugin's `federated`
+option or `cartog serve --federated`. `[mcp] federated = true` in `.cartog.toml` only lets it list
+and search other projects by symbol name. Full walkthrough:
+**[how-to/query-another-project.md](how-to/query-another-project.md)**.
 
 ## Commands and Configuration
 

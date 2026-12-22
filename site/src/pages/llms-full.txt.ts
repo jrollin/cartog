@@ -40,8 +40,9 @@ Then, in a repository: \`cartog init && cartog index .\`
 ## MCP server
 
 \`cartog serve\` speaks the Model Context Protocol over stdio and exposes 16 tools
-(18 when the opt-in cross-project tools are enabled with \`[mcp] federated = true\`
-or \`cartog serve --federated\`). \`cartog ide\` writes the config into installed
+(18 when cross-project access is on. The plugin's \`federated\` option or
+\`cartog serve --federated\` also adds a \`project\` argument to the read tools;
+\`[mcp] federated = true\` only lists and searches other projects by symbol name). \`cartog ide\` writes the config into installed
 editors; \`cartog uninstall\` takes it out again. Reference: ${SITE}/usage.html#mcp-server
 
 ## Markdown for agents

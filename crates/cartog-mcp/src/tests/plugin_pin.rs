@@ -8,6 +8,7 @@
 
 use super::test_provider;
 use crate::*;
+use rmcp::handler::server::wrapper::Parameters;
 
 fn pin(behind: bool) -> Option<PluginPin> {
     Some(PluginPin {
@@ -80,7 +81,7 @@ fn instructions_stay_silent_when_degraded_even_if_behind() {
 async fn stats_carry_pin_and_command_only_when_behind() {
     let (_dir, server) = primary(pin(true));
     let structured = server
-        .cartog_stats()
+        .cartog_stats(Parameters(StatsParams::default()))
         .await
         .expect("stats succeeds")
         .structured_content
@@ -99,7 +100,7 @@ async fn stats_carry_pin_and_command_only_when_behind() {
 async fn stats_omit_pin_fields_when_current() {
     let (_dir, server) = primary(pin(false));
     let structured = server
-        .cartog_stats()
+        .cartog_stats(Parameters(StatsParams::default()))
         .await
         .expect("stats succeeds")
         .structured_content
@@ -113,7 +114,7 @@ async fn stats_omit_pin_fields_when_current() {
 #[tokio::test]
 async fn stats_omit_pin_fields_when_degraded() {
     let structured = degraded(pin(true))
-        .cartog_stats()
+        .cartog_stats(Parameters(StatsParams::default()))
         .await
         .expect("stats succeeds")
         .structured_content

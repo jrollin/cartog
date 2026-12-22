@@ -1,7 +1,5 @@
 //! MCP graph-navigation tools: outline, refs, callees, impact, trace, hierarchy, deps.
 
-use std::sync::Arc;
-
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ErrorData as McpError};
 
 use crate::types::*;
@@ -22,14 +20,12 @@ impl CartogServer {
         Parameters(params): Parameters<OutlineParams>,
     ) -> Result<CallToolResult, McpError> {
         let file = params.file;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(file = %file, "outline");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let file = t.stored_path(&file)?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let mut symbols = db
                 .outline(&file)
                 .map_err(|e| mcp_err(format!("outline query failed: {e}")))?;
@@ -41,10 +37,17 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&symbols)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(SymbolList { results: symbols }).ok();
-            tool_response(&db, json, structured, "cartog_outline", omitted, stale)
+            tool_response(
+                &db,
+                &t.empty_hint(),
+                json,
+                structured,
+                "cartog_outline",
+                omitted,
+                t.stale(),
+            )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Find all references to a symbol (calls, imports, inherits, type references, raises).
@@ -63,10 +66,8 @@ impl CartogServer {
     ) -> Result<CallToolResult, McpError> {
         let name = params.name;
         let kind_str = params.kind;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             let kind_filter = kind_str
                 .as_deref()
                 .map(|s| {
@@ -80,9 +81,8 @@ impl CartogServer {
                 .transpose()?;
 
             debug!(name = %name, kind = ?kind_filter, "refs");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let results = db
                 .refs(&name, kind_filter)
                 .map_err(|e| mcp_err(format!("refs query failed: {e}")))?;
@@ -106,16 +106,16 @@ impl CartogServer {
             let structured = serde_json::to_value(RefList { results: entries }).ok();
             tool_response_named(
                 &db,
+                &t.empty_hint(),
                 json,
                 structured,
                 "cartog_refs",
                 omitted,
                 Some(&name),
-                stale,
+                t.stale(),
             )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Find what a symbol calls.
@@ -133,14 +133,11 @@ impl CartogServer {
         Parameters(params): Parameters<CalleesParams>,
     ) -> Result<CallToolResult, McpError> {
         let name = params.name;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(name = %name, "callees");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let edges = db
                 .callees(&name)
                 .map_err(|e| mcp_err(format!("callees query failed: {e}")))?;
@@ -151,16 +148,16 @@ impl CartogServer {
             let structured = serde_json::to_value(EdgeList { results: edges }).ok();
             tool_response_named(
                 &db,
+                &t.empty_hint(),
                 json,
                 structured,
                 "cartog_callees",
                 omitted,
                 Some(&name),
-                stale,
+                t.stale(),
             )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Transitive impact analysis — what breaks if this symbol changes?
@@ -179,14 +176,11 @@ impl CartogServer {
     ) -> Result<CallToolResult, McpError> {
         let name = params.name;
         let depth = params.depth.unwrap_or(3).min(MAX_IMPACT_DEPTH);
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(name = %name, depth, "impact");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let results = db
                 .impact(&name, depth)
                 .map_err(|e| mcp_err(format!("impact query failed: {e}")))?;
@@ -202,16 +196,16 @@ impl CartogServer {
             let structured = serde_json::to_value(ImpactList { results: entries }).ok();
             tool_response_named(
                 &db,
+                &t.empty_hint(),
                 json,
                 structured,
                 "cartog_impact",
                 omitted,
                 Some(&name),
-                stale,
+                t.stale(),
             )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Find a call path between two symbols, with each hop's body inline.
@@ -231,15 +225,11 @@ impl CartogServer {
         let from = params.from;
         let to = params.to;
         let depth = params.depth.unwrap_or(8).min(MAX_TRACE_DEPTH);
-        let db = Arc::clone(&self.db);
-        let cwd = Arc::clone(&self.cwd);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(from = %from, to = %to, depth, "trace");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let path = db
                 .trace(&from, &to, depth)
                 .map_err(|e| mcp_err(format!("trace query failed: {e}")))?;
@@ -251,7 +241,7 @@ impl CartogServer {
                 .map(|h| TraceHop {
                     // Compact bounds each hop body to a snippet (preview), keeping
                     // the path readable without shipping full function bodies.
-                    body: trace_hop_body(&db, &cwd, &h.source_id).map(|b| {
+                    body: trace_hop_body(&db, &t.root, &h.source_id).map(|b| {
                         if compact {
                             rag::search::snippet(&b)
                         } else {
@@ -276,16 +266,16 @@ impl CartogServer {
             let structured = serde_json::to_value(&result).ok();
             tool_response_named(
                 &db,
+                &t.empty_hint(),
                 json,
                 structured,
                 "cartog_trace",
                 omitted,
                 Some(&from),
-                stale,
+                t.stale(),
             )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Show inheritance hierarchy for a class.
@@ -303,14 +293,11 @@ impl CartogServer {
         Parameters(params): Parameters<HierarchyParams>,
     ) -> Result<CallToolResult, McpError> {
         let name = params.name;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(name = %name, "hierarchy");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let pairs = db
                 .hierarchy(&name)
                 .map_err(|e| mcp_err(format!("hierarchy query failed: {e}")))?;
@@ -326,16 +313,16 @@ impl CartogServer {
             let structured = serde_json::to_value(HierarchyList { results: entries }).ok();
             tool_response_named(
                 &db,
+                &t.empty_hint(),
                 json,
                 structured,
                 "cartog_hierarchy",
                 omitted,
                 Some(&name),
-                stale,
+                t.stale(),
             )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// File-level import dependencies.
@@ -353,14 +340,12 @@ impl CartogServer {
         Parameters(params): Parameters<DepsParams>,
     ) -> Result<CallToolResult, McpError> {
         let file = params.file;
-        let db = Arc::clone(&self.db);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             debug!(file = %file, "deps");
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let file = t.stored_path(&file)?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let edges = db
                 .file_deps(&file)
                 .map_err(|e| mcp_err(format!("deps query failed: {e}")))?;
@@ -369,9 +354,16 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&edges)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(EdgeList { results: edges }).ok();
-            tool_response(&db, json, structured, "cartog_deps", omitted, stale)
+            tool_response(
+                &db,
+                &t.empty_hint(),
+                json,
+                structured,
+                "cartog_deps",
+                omitted,
+                t.stale(),
+            )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 }

@@ -358,6 +358,23 @@ impl Database {
         Ok(n as u32)
     }
 
+    /// Unresolve every edge the heuristic decided (resolved or exhausted), so a
+    /// global pass judges it against the current symbols. LSP verdicts stay.
+    ///
+    /// tx-safe: single statement — see [`Self::begin_indexing_tx`].
+    pub fn reset_heuristic_resolutions(&self) -> Result<u32> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE edges SET target_id = NULL, resolution_state = 0, resolution_source = NULL
+             WHERE resolution_state = 4
+                OR (resolution_state = 1 AND COALESCE(resolution_source, '') != 'lsp')",
+                [],
+            )
+            .context("Failed to reset heuristic edge resolutions")?;
+        Ok(n as u32)
+    }
+
     /// Recompute in-degree centrality after an incremental re-index.
     ///
     /// Scoping the reset to dirty files cannot be correct: a symbol in an

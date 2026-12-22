@@ -1226,3 +1226,58 @@ path_style = true
     );
     assert!(!dst_db.exists(), "destination must not be created");
 }
+
+/// The folder of a custom `[database] path` is a guess: `pull` must record the project.
+#[test]
+fn pull_records_the_project_that_owns_a_custom_database() {
+    if skip_unless_deps_present() {
+        return;
+    }
+    let Some(floci) = FlociContainer::start() else {
+        eprintln!("SKIP: could not start floci container");
+        return;
+    };
+    let endpoint = floci.endpoint();
+    create_bucket(&endpoint, "cartog-owner");
+
+    let work = tempfile::TempDir::new().unwrap();
+    let base = work.path().canonicalize().unwrap();
+    let src_db = base.join("src.sqlite");
+    build_minimal_index(&base.join("source"), &src_db);
+    let project = base.join("project");
+    let cache = base.join("cache");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(
+        project.join(".cartog.toml"),
+        format!(
+            "[database]\npath = '{}'\n[remote]\nurl = \"s3://cartog-owner/index.sqlite\"\n\
+             region = \"us-east-1\"\nendpoint = \"{endpoint}\"\npath_style = true\n",
+            cache.join("own.db").display()
+        ),
+    )
+    .unwrap();
+    let registry = base.join("projects.sqlite");
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_cartog"))
+            .args(args)
+            .current_dir(&project)
+            .envs(test_env())
+            .env(cartog::registry::REGISTRY_ENV, &registry)
+            .env("HOME", base.join("home"))
+            .env("XDG_STATE_HOME", base.join("home/state"))
+            .env_remove("CARTOG_DB")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    run(&["--db", src_db.to_str().unwrap(), "push"]);
+    // `--db` above records nothing, so the row below is the plain pull's.
+    run(&["pull"]);
+
+    let rows = cartog_registry::list_projects_at(&registry, None, 0).projects;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].root, project);
+}

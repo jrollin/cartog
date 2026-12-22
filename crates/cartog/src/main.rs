@@ -9,7 +9,7 @@ use anyhow::Result;
 use cartog_mcp as mcp;
 use clap::Parser;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use cli::{Cli, Command, ProjectsCommand, RagCommand, SelfCommand};
@@ -51,6 +51,45 @@ fn indexes_with_config(cmd: &Command) -> bool {
     )
 }
 
+/// Commands that read or write the current project's index.
+fn opens_project_db(cmd: &Command) -> bool {
+    !matches!(
+        cmd,
+        Command::Config
+            | Command::Init { .. }
+            | Command::Ide { .. }
+            | Command::Install { .. }
+            | Command::Uninstall { .. }
+            | Command::Rag(RagCommand::Setup)
+            | Command::Projects(_)
+            | Command::Self_(_)
+            | Command::Completions { .. }
+            | Command::Manpage
+    )
+}
+
+/// A cloned repository must not read or overwrite another project's index.
+fn refuse_foreign_db(db_path: &Path, root: Option<&Path>) -> Result<()> {
+    // SQLite opens a `file:` URI wherever it points, which the owner check cannot follow.
+    if db_path.to_string_lossy().starts_with("file:") {
+        anyhow::bail!(
+            "`[database] path` in .cartog.toml is a `file:` URI ({}). Use a plain file path, \
+             or pass --db <PATH>.",
+            db_path.display()
+        );
+    }
+    if let Some(owner) = root.and_then(|root| config::foreign_db_owner(db_path, root)) {
+        anyhow::bail!(
+            "this repository points cartog at {}, the index of another project ({}). \
+             Refusing to use it: check `[database] path` in .cartog.toml and any `.cartog` \
+             symlink. If this is intended, pass --db <PATH> or set CARTOG_DB.",
+            db_path.display(),
+            owner.display()
+        );
+    }
+    Ok(())
+}
+
 /// Explicit one-shot index creators gated by the consent rule: with no config
 /// and no existing index, these refuse rather than materialize a `.cartog/`.
 /// Defined as the `indexes_with_config` set minus `Serve` (which starts
@@ -58,6 +97,32 @@ fn indexes_with_config(cmd: &Command) -> bool {
 /// gated automatically, not silently bypassed.
 fn is_gated_write_command(cmd: &Command) -> bool {
     indexes_with_config(cmd) && !matches!(cmd, Command::Serve { .. })
+}
+
+/// `path` against the cwd, so the owner check and every open see the same file.
+/// SQLite's `:memory:` and `file:` names are not file paths.
+fn absolute_db_path(path: PathBuf) -> PathBuf {
+    let name = path.to_string_lossy();
+    if name == ":memory:" || name.starts_with("file:") {
+        return path;
+    }
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+/// The directory a command is about to index, when it may seed a new database.
+fn seed_index_root(cmd: &Command) -> Option<&Path> {
+    match cmd {
+        Command::Index {
+            path, force: false, ..
+        }
+        | Command::Rag(RagCommand::Index {
+            path, force: false, ..
+        })
+        | Command::Watch { path, .. } => Some(Path::new(path)),
+        // Without `--watch` nothing indexes next: the copy would answer as this worktree.
+        Command::Serve { watch: true, .. } => Some(Path::new(".")),
+        _ => None,
+    }
 }
 
 /// Long-lived commands (`serve`, `watch`) skip the auto-check — they run
@@ -70,8 +135,7 @@ fn classify_command(cmd: &Command) -> CommandKind {
 }
 
 /// Walk up from cwd to the git root (`cartog_core::is_git_root`); fall back to cwd. Used by `doctor` and `self migrate-db`.
-fn project_root_from_cwd() -> std::path::PathBuf {
-    use std::path::PathBuf;
+fn project_root_from_cwd() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
     loop {
@@ -158,7 +222,18 @@ fn main() -> Result<()> {
     }
     let cartog_config = config_load.config_or_default();
 
-    let db_path = config::resolve_db_path(cli.db.clone(), &cartog_config);
+    let db_path = absolute_db_path(config::resolve_db_path(cli.db.clone(), &cartog_config));
+    let configured_db = cartog_config
+        .database
+        .as_ref()
+        .is_some_and(|d| d.path.is_some());
+    let project_root =
+        config::current_project_root(config_path.as_deref().filter(|_| configured_db));
+    if cli.db.is_none() && opens_project_db(&cli.command) {
+        refuse_foreign_db(&db_path, project_root.as_deref())?;
+    }
+    // What `serve` and `pull` record. `--db` says nothing about which project it serves.
+    let recorded_root = project_root.filter(|_| cli.db.is_none());
     // Consent gate: may we create a fresh `.cartog/` for this project? True when
     // a `.cartog.toml` exists (parsed or not), the DB already exists, or
     // `CARTOG_AUTO_INIT` is set. The explicit one-shot creators (`index` /
@@ -183,6 +258,9 @@ fn main() -> Result<()> {
     let db_path_unknown = creation.is_db_path_unknown();
     let allow_create = creation.is_allowed();
     if !allow_create && !db_path_unknown && is_gated_write_command(&cli.command) {
+        if let Some(advice) = commands::launch_workspace_advice() {
+            anyhow::bail!("refusing to create an index: {advice}.");
+        }
         anyhow::bail!(
             "no .cartog.toml in this project and no existing index — refusing to \
              create one. Run `cartog init` to opt in (then `cartog index .`), or set \
@@ -222,6 +300,16 @@ fn main() -> Result<()> {
         .map(|r| r.to_search_tuning())
         .unwrap_or_default();
     let lsp_overrides = config::to_lsp_overrides(&cartog_config);
+
+    // Linked worktree: copy the main checkout's index instead of building from nothing.
+    // Resolved even without consent: a degraded `serve` may get it later.
+    let worktree_seed = std::env::current_dir().ok().and_then(|cwd| {
+        config::resolve_worktree_seed(&cwd, &db_path, cli.db.is_some(), &cartog_config)
+    });
+    let seeded_from = match (&worktree_seed, seed_index_root(&cli.command)) {
+        (Some(seed), Some(root)) if allow_create => seed.apply(&db_path, root),
+        _ => None,
+    };
 
     let is_serve = matches!(cli.command, Command::Serve { .. });
     let is_watch = matches!(cli.command, Command::Watch { .. });
@@ -266,6 +354,9 @@ fn main() -> Result<()> {
     // Field-stripping only applies to JSON output (a no-op for human text).
     let compact = cli.json && cli.compact;
 
+    // The Claude Code plugin's channel for the federated opt-in.
+    let federated_env = std::env::var("CARTOG_MCP_FEDERATED").ok();
+
     // Classify before the match consumes cli.command.
     let command_kind = classify_command(&cli.command);
 
@@ -275,6 +366,7 @@ fn main() -> Result<()> {
             force,
             no_lsp,
             jobs,
+            rag,
         } => {
             // --jobs wins over CARTOG_JOBS / [index] jobs (already in walk_filter).
             let filter = match jobs {
@@ -295,6 +387,8 @@ fn main() -> Result<()> {
                 &lsp_overrides,
                 &filter,
                 project_source,
+                seeded_from.as_deref(),
+                rag.then_some(&provider_config),
             )
         }
         Command::Outline { file } => commands::cmd_outline(
@@ -380,6 +474,7 @@ fn main() -> Result<()> {
             remote.as_deref(),
             force,
             no_sign_request,
+            recorded_root.as_deref(),
             cli.json,
         ),
         Command::Config => commands::cmd_config(
@@ -388,6 +483,7 @@ fn main() -> Result<()> {
             config_rejected,
             &db_path,
             cli.json,
+            federated_env.as_deref(),
         ),
         Command::Doctor => commands::cmd_doctor(
             &cartog_config,
@@ -524,8 +620,14 @@ fn main() -> Result<()> {
                 config_usable: Some(std::sync::Arc::new(|path: &Path| {
                     config::read_config(path).is_some()
                 })),
-                federated: config::resolve_federated(federated, &cartog_config),
+                federated: config::resolve_federated(
+                    federated,
+                    federated_env.as_deref(),
+                    &cartog_config,
+                ),
                 plugin_pin: commands::plugin_pin_for_serve(),
+                worktree_seed,
+                project_root: recorded_root,
             };
             let result = runtime.block_on(mcp::run_server(
                 &db_path,
@@ -553,11 +655,39 @@ fn main() -> Result<()> {
                 &walk_filter,
                 project_source,
             ),
-            RagCommand::Search { query, kind, limit } => commands::cmd_rag_search(
+            RagCommand::Search {
+                query,
+                kind,
+                limit,
+                all: true,
+                under,
+                lang,
+                max_projects,
+            } => commands::cmd_rag_search_all(
                 &db_path,
                 &query,
                 kind,
                 limit,
+                &commands::FanoutFilter {
+                    under: under.map(Into::into),
+                    lang,
+                    max_projects,
+                },
+                &provider_config,
+                &search_tuning,
+                commands::OutputOpts {
+                    json: cli.json,
+                    compact,
+                    token_budget,
+                },
+            ),
+            RagCommand::Search {
+                query, kind, limit, ..
+            } => commands::cmd_rag_search(
+                &db_path,
+                &query,
+                kind,
+                limit.unwrap_or(10),
                 cli.json,
                 compact,
                 token_budget,

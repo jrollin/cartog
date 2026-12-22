@@ -20,7 +20,7 @@ use serde::Serialize;
 use cartog_db::Database;
 use cartog_registry::DeclaredUpdate;
 
-use crate::config::{resolve_project_at, DeclaredAtRoot};
+use crate::config::{foreign_db_owner, resolve_project_at, DeclaredAtRoot};
 use crate::registry_hook::{record_backfilled, record_declared, resolve_declared};
 
 #[derive(Debug, Serialize)]
@@ -73,6 +73,11 @@ pub fn cmd_projects_add(path: &str, json: bool) -> Result<()> {
              `projects add` registers an index that already exists; it never creates one.",
             root.display()
         ),
+        Outcome::ForeignIndex(owner) => bail!(
+            "'{}' points at the index of another project ({}), so it was not registered",
+            root.display(),
+            owner.display()
+        ),
     };
 
     super::super::shared::output(&payload, json, None, |p| {
@@ -102,6 +107,11 @@ pub fn cmd_projects_scan(dir: &str, depth: u32, dry_run: bool, json: bool) -> Re
         match register_root(&root, dry_run) {
             Outcome::Registered(row) => registered.push(row),
             Outcome::NoIndex => skipped_no_index += 1,
+            Outcome::ForeignIndex(owner) => eprintln!(
+                "warning: skipped '{}': it points at the index of another project ({})",
+                root.display(),
+                owner.display()
+            ),
         }
     }
 
@@ -149,6 +159,8 @@ enum Outcome {
     Registered(RegisteredJson),
     /// No database at the resolved path — cartog has never indexed this root.
     NoIndex,
+    /// The root's config or a symlink leads to this other project's database.
+    ForeignIndex(PathBuf),
 }
 
 /// Register `root` if it holds a database, else report why not.
@@ -163,6 +175,9 @@ fn register_root(root: &Path, dry_run: bool) -> Outcome {
     let resolved = resolve_project_at(root);
     if !resolved.db_path.is_file() {
         return Outcome::NoIndex;
+    }
+    if let Some(owner) = foreign_db_owner(&resolved.db_path, root) {
+        return Outcome::ForeignIndex(owner);
     }
 
     // A rejected config declares *nothing*; it does not declare "no name". So

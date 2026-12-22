@@ -52,6 +52,10 @@ claude mcp add cartog -- cartog serve --watch              # user scope
 claude mcp add --scope project cartog -- cartog serve --watch
 ```
 
+Cross-project access is off by default. Add `"--federated"` to `args` to let the agent read other
+indexed projects. The Claude Code plugin has a `federated` option instead. See
+[how-to/query-another-project.md](how-to/query-another-project.md).
+
 Under `--watch`, embeddings auto-refresh on file change when the repo already
 has embeddings (run `cartog rag index` once to opt in), no `--rag` needed. Add
 `"--rag"` to `args` only to force embedding on a repo that has never been

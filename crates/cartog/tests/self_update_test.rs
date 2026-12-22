@@ -645,11 +645,14 @@ fn self_rollback_swaps_old_back_in_when_present() {
     let backup = install_dir.path().join("cartog.old");
     std::fs::copy(&bin, &backup).unwrap();
     // Append a marker to the *current* binary so we can tell it apart from
-    // the backup by size. fs::write replaces content but preserves perms,
-    // so the executable bit copy_cartog_into set survives.
+    // the backup by size. A new file, not an in-place write: macOS caches a
+    // signature per inode and SIGKILLs a binary modified under it.
     let mut current_bytes = std::fs::read(&bin).unwrap();
     current_bytes.extend_from_slice(b"\n#current-marker\n");
-    std::fs::write(&bin, &current_bytes).unwrap();
+    let marked = install_dir.path().join("cartog.marked");
+    std::fs::write(&marked, &current_bytes).unwrap();
+    std::fs::set_permissions(&marked, std::fs::metadata(&bin).unwrap().permissions()).unwrap();
+    std::fs::rename(&marked, &bin).unwrap();
     let backup_size = std::fs::metadata(&backup).unwrap().len();
 
     let out = run_self_rollback(&bin, home.path());

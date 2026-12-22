@@ -67,31 +67,63 @@ pub(crate) fn git_head_commit(root: &Path) -> Option<String> {
 /// Returns a sorted, deduplicated list of file paths relative to `root`.
 /// Returns `Err` if not inside a git repository.
 pub fn git_recently_changed_files(root: &Path, commits: u32) -> Result<Vec<String>> {
+    recently_changed(root, commits, Repo::Own)
+}
+
+/// [`git_recently_changed_files`] for a repository the user did not open: nothing
+/// its configuration names runs and nothing in it is written.
+///
+/// Unstaged edits are left out, since comparing the working tree runs the
+/// repository's clean filters and refreshes its index. A partial clone is not
+/// completed from its remote.
+///
+/// # Errors
+/// When git cannot be run in `root`.
+pub fn git_recently_changed_files_foreign(root: &Path, commits: u32) -> Result<Vec<String>> {
+    recently_changed(root, commits, Repo::Foreign)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repo {
+    Own,
+    Foreign,
+}
+
+fn recently_changed(root: &Path, commits: u32, repo: Repo) -> Result<Vec<String>> {
     use std::collections::BTreeSet;
     let mut changed = BTreeSet::new();
+    let run = |args: &[&str]| {
+        let mut command = git_command(root, args);
+        if repo == Repo::Foreign {
+            command
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        command.output().ok()
+    };
 
     // Files changed in last N commits
-    let output = git_cmd(
-        root,
-        &[
-            "log",
-            "--name-only",
-            "--pretty=format:",
-            &format!("-{commits}"),
-        ],
-    )
+    let output = run(&[
+        "log",
+        "--name-only",
+        "--pretty=format:",
+        &format!("-{commits}"),
+    ])
     .context("Failed to run git — are you in a git repository?")?;
     if output.status.success() {
         changed.extend(parse_git_lines(&output.stdout));
     }
 
-    // Working tree changes (unstaged + staged + untracked)
+    let unstaged: &[&str] = &["diff", "--name-only"];
     for args in [
-        &["diff", "--name-only"][..],
-        &["diff", "--name-only", "--cached"][..],
-        &["ls-files", "--others", "--exclude-standard"][..],
+        unstaged,
+        &["diff", "--name-only", "--cached"],
+        &["ls-files", "--others", "--exclude-standard"],
     ] {
-        if let Some(out) = git_cmd(root, args) {
+        if repo == Repo::Foreign && args == unstaged {
+            continue;
+        }
+        if let Some(out) = run(args) {
             if out.status.success() {
                 changed.extend(parse_git_lines(&out.stdout));
             }
@@ -103,12 +135,20 @@ pub fn git_recently_changed_files(root: &Path, commits: u32) -> Result<Vec<Strin
 
 /// Run a git command with stdin suppressed to prevent interactive prompts.
 fn git_cmd(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    std::process::Command::new("git")
+    git_command(root, args).output().ok()
+}
+
+pub(crate) fn git_command(root: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        // A repository's own config can name a program for git to run here.
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "log.showSignature=false"])
         .args(args)
-        .current_dir(root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()
+        .current_dir(cartog_core::without_verbatim_prefix(root))
+        .stdin(std::process::Stdio::null());
+    command
 }
 
 /// Parse lines from git command output, filtering empty lines.

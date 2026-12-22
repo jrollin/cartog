@@ -1,7 +1,5 @@
 //! MCP semantic-search tools: rag_search, context.
 
-use std::sync::Arc;
-
 use rmcp::{handler::server::wrapper::Parameters, tool, tool_router, ErrorData as McpError};
 
 use crate::types::*;
@@ -29,12 +27,10 @@ impl CartogServer {
         let query = params.query;
         let kind_str = params.kind;
         let limit = params.limit.unwrap_or(10).min(MAX_SEARCH_LIMIT);
-        let db = Arc::clone(&self.db);
         let provider = Arc::clone(&self.embedding_provider);
         let reranker = Arc::clone(&self.reranker_provider);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             if query.is_empty() {
                 return Err(mcp_err("query cannot be empty"));
             }
@@ -63,7 +59,8 @@ impl CartogServer {
             reranker
                 .prime()
                 .map_err(|_| mcp_err("internal error: reranker lock poisoned (server restart required)"))?;
-            let db = db.lock().map_err(|_| mcp_err("internal error: database lock poisoned (server restart required)"))?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
 
             let mut provider = provider
                 .lock()
@@ -71,12 +68,16 @@ impl CartogServer {
             let mut reranker = reranker
                 .get()
                 .map_err(|_| mcp_err("internal error: reranker lock poisoned (server restart required)"))?;
+            let tuning = rag::search::SearchTuning {
+                use_vectors: t.check_vectors(&db, provider.as_ref())?,
+                ..Default::default()
+            };
             let mut result = match reranker.as_mut().and_then(|r| r.as_mut()) {
-                Some(r) => rag::search::hybrid_search(
-                    &db, &query, limit, kind_filter, provider.as_mut(), Some(r.as_mut()),
+                Some(r) => rag::search::hybrid_search_tuned(
+                    &db, &query, limit, kind_filter, provider.as_mut(), Some(r.as_mut()), &tuning,
                 ),
-                None => rag::search::hybrid_search(
-                    &db, &query, limit, kind_filter, provider.as_mut(), None,
+                None => rag::search::hybrid_search_tuned(
+                    &db, &query, limit, kind_filter, provider.as_mut(), None, &tuning,
                 ),
             }.map_err(|e| mcp_err(format!("semantic search failed: {e}")))?;
             // Compact-by-default: bound each body to a snippet (the tool advertises
@@ -90,10 +91,9 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(&result).ok();
-            tool_response(&db, json, structured, "cartog_rag_search", omitted, stale)
+            tool_response(&db, &t.empty_hint(), json, structured, "cartog_rag_search", omitted, t.stale())
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 
     /// Build a one-shot task-context bundle fusing semantic search, structural
@@ -116,12 +116,10 @@ impl CartogServer {
             .tokens
             .unwrap_or(DEFAULT_CONTEXT_TOKENS)
             .min(MAX_CONTEXT_TOKENS);
-        let db = Arc::clone(&self.db);
         let provider = Arc::clone(&self.embedding_provider);
         let reranker = Arc::clone(&self.reranker_provider);
-        let stale = self.stale_snapshot();
 
-        tokio::task::spawn_blocking(move || {
+        self.on_target(params.project, move |t| {
             if task.is_empty() {
                 return Err(mcp_err("task description cannot be empty"));
             }
@@ -130,9 +128,8 @@ impl CartogServer {
             reranker.prime().map_err(|_| {
                 mcp_err("internal error: reranker lock poisoned (server restart required)")
             })?;
-            let db = db.lock().map_err(|_| {
-                mcp_err("internal error: database lock poisoned (server restart required)")
-            })?;
+            let conn = t.conn();
+            let db = lock_db(&conn)?;
             let mut provider = provider.lock().map_err(|_| {
                 mcp_err(
                     "internal error: embedding provider lock poisoned (server restart required)",
@@ -141,7 +138,8 @@ impl CartogServer {
             let mut reranker = reranker.get().map_err(|_| {
                 mcp_err("internal error: reranker lock poisoned (server restart required)")
             })?;
-            let opts = rag::context::ContextOptions::default();
+            let mut opts = rag::context::ContextOptions::default();
+            opts.tuning.use_vectors = t.check_vectors(&db, provider.as_ref())?;
             let result = match reranker.as_mut().and_then(|r| r.as_mut()) {
                 Some(r) => rag::context::build_task_context(
                     &db,
@@ -173,9 +171,16 @@ impl CartogServer {
             let json = serde_json::to_string_pretty(&result)
                 .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
             let structured = serde_json::to_value(&result).ok();
-            tool_response(&db, json, structured, "cartog_context", omitted, stale)
+            tool_response(
+                &db,
+                &t.empty_hint(),
+                json,
+                structured,
+                "cartog_context",
+                omitted,
+                t.stale(),
+            )
         })
         .await
-        .map_err(|e| mcp_err(format!("task join failed: {e}")))?
     }
 }

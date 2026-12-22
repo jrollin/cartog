@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 
-use super::shared::{open_db, output, truncate_to_budget};
+use super::shared::{launch_workspace_advice, open_db, output, truncate_to_budget};
 use super::{mermaid, remote};
 use crate::cli::SymbolKindFilter;
 use crate::config::CartogConfig;
@@ -31,6 +31,7 @@ pub fn cmd_push(
 }
 
 /// Download an index DB from S3-compatible storage into the local project.
+#[allow(clippy::too_many_arguments)] // thin adapter; every arg is a distinct config source
 pub fn cmd_pull(
     db_path: &Path,
     config: &CartogConfig,
@@ -38,6 +39,7 @@ pub fn cmd_pull(
     cli_remote: Option<&str>,
     force: bool,
     no_sign_request: bool,
+    project_root: Option<&Path>,
     json: bool,
 ) -> Result<()> {
     remote::pull_index(
@@ -47,8 +49,18 @@ pub fn cmd_pull(
         cli_remote,
         force,
         no_sign_request,
+        project_root,
         json,
     )
+}
+
+#[derive(Serialize)]
+struct StatsReport {
+    #[serde(flatten)]
+    stats: cartog_db::IndexStats,
+    /// Present only when over [`cartog_db::WAL_WARN_BYTES`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wal_bytes: Option<u64>,
 }
 
 /// Index statistics summary.
@@ -67,9 +79,19 @@ pub fn cmd_stats(
         return output(&report, json, token_budget, |r| render_savings(&scope, r));
     }
 
-    let stats = db.stats()?;
-    output(&stats, json, token_budget, |stats| {
+    let wal_bytes = db.wal_size_bytes();
+    let wal_warning = cartog_db::wal_size_warning(wal_bytes);
+    let report = StatsReport {
+        stats: db.stats()?,
+        wal_bytes: wal_warning.is_some().then_some(wal_bytes),
+    };
+    output(&report, json, token_budget, |report| {
+        let stats = &report.stats;
         let mut out = String::new();
+        // First, so token-budget truncation keeps it.
+        if let Some(w) = &wal_warning {
+            out.push_str(&format!("Warning: {w}\n\n"));
+        }
         out.push_str(&format!("Files:    {}\n", stats.num_files));
         out.push_str(&format!("Symbols:  {}\n", stats.num_symbols));
         let mut edge_parts = vec![format!("{} resolved", stats.num_resolved)];
@@ -97,7 +119,12 @@ pub fn cmd_stats(
             }
         }
         if stats.num_files == 0 {
-            out.push_str("\nIndex is empty — run `cartog index .` to build the code graph.\n");
+            out.push_str(&match launch_workspace_advice() {
+                Some(advice) => format!("\nIndex is empty: {advice}.\n"),
+                None => {
+                    "\nIndex is empty — run `cartog index .` to build the code graph.\n".to_string()
+                }
+            });
         }
         out
     })
@@ -116,14 +143,23 @@ pub fn cmd_map(
     let files = db.all_files()?;
 
     if files.is_empty() {
+        let advice = if json {
+            None
+        } else {
+            launch_workspace_advice()
+        };
+        let hint = |quote: char| match &advice {
+            Some(a) => format!("No files indexed: {a}."),
+            None => format!("No files indexed. Run {quote}cartog index .{quote} first."),
+        };
         if json {
             println!("{{}}");
         } else if mermaid {
             // Tell the user to index before pasting the (empty) diagram.
-            eprintln!("No files indexed. Run `cartog index .` first.");
+            eprintln!("{}", hint('`'));
             println!("graph TD\n    repo[\"Repo (empty)\"]");
         } else {
-            println!("No files indexed. Run 'cartog index .' first.");
+            println!("{}", hint('\''));
         }
         return Ok(());
     }

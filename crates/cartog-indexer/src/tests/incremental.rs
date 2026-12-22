@@ -896,3 +896,60 @@ fn test_index_directory_rolls_back_on_disk_full() {
         "seed file's symbol count must be byte-identical after the rolled-back run"
     );
 }
+
+#[test]
+fn reindex_moves_an_unchanged_symbol_and_keeps_its_embedding() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let root = super::visible_dir(&tmp, "p");
+    let body = "def moved():\n    return 'long enough to be stored as symbol content'\n";
+    std::fs::write(root.join("a.py"), body).unwrap();
+    let db = cartog_db::Database::open_memory().unwrap();
+    let index = || {
+        index_directory(
+            &db,
+            &root,
+            false,
+            false,
+            None,
+            None,
+            crate::RedactionConfig::default(),
+            &std::collections::HashMap::new(),
+            &crate::WalkFilter::unrestricted(),
+        )
+        .unwrap()
+    };
+    index();
+    let id = db.outline("a.py").unwrap()[0].id.clone();
+    let embedding = db.get_or_create_embedding_id(&id).unwrap();
+    let vector = vec![0u8; cartog_db::DEFAULT_EMBEDDING_DIM * 4];
+    db.upsert_embedding(embedding, &vector).unwrap();
+    let before = db.outline("a.py").unwrap().remove(0);
+
+    let above = "import os\n\n\n";
+    std::fs::write(root.join("a.py"), format!("{above}{body}")).unwrap();
+    index();
+
+    let after = db
+        .outline("a.py")
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap();
+    let shift = above.len() as u32;
+    assert_eq!(
+        (
+            after.start_line,
+            after.end_line,
+            after.start_byte,
+            after.end_byte
+        ),
+        (
+            before.start_line + 3,
+            before.end_line + 3,
+            before.start_byte + shift,
+            before.end_byte + shift
+        )
+    );
+    assert_eq!(db.embedding_count().unwrap(), 1);
+    assert_eq!(db.get_or_create_embedding_id(&id).unwrap(), embedding);
+}

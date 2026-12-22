@@ -11,6 +11,9 @@ pub struct RagIndexResult {
     pub symbols_embedded: u32,
     pub symbols_skipped: u32,
     pub total_content_symbols: u32,
+    /// Skips caused by the provider failing, so a caller can tell an outage from short texts.
+    #[serde(skip)]
+    pub symbols_failed: u32,
 }
 
 /// Maximum number of texts sent to the embedding engine in one call.
@@ -66,6 +69,7 @@ fn flush_embedding_batch<P: EmbeddingProvider + ?Sized>(
                     Err(e2) => {
                         tracing::warn!(symbol = %sid, error = %e2, "embedding failed, skipping");
                         result.symbols_skipped += 1;
+                        result.symbols_failed += 1;
                     }
                 }
             }
