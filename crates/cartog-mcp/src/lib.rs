@@ -386,9 +386,9 @@ fn suggestions_for(tool: &str) -> Option<&'static str> {
     match tool {
         "cartog_index" => Some("Next: use cartog_map to orient yourself, cartog_rag_search to find code, or cartog_search to look up a symbol name."),
         "cartog_map" => Some("Next: use cartog_outline on an interesting file, cartog_rag_search for a concept, or cartog_search for a specific name."),
-        "cartog_search" => Some("Next: use cartog_refs to find usages, cartog_callees to trace calls, or cartog_impact to assess blast radius."),
+        "cartog_search" => Some("Next: use cartog_refs (instead of grep) to find callers and usages, cartog_callees to trace calls, or cartog_impact to assess blast radius."),
         "cartog_rag_search" => Some("Next: use cartog_outline to see file structure, or cartog_refs to find all usages of a symbol."),
-        "cartog_context" => Some("Next: use cartog_outline or Read on a returned symbol, or cartog_trace to follow a call path between two of them."),
+        "cartog_context" => Some("Next: use cartog_refs (instead of grep) to find who calls or uses a returned symbol, cartog_trace to follow a call path between two of them, or cartog_outline to see the rest of a file."),
         "cartog_outline" => Some("Next: use Read with offset/limit to see specific lines, or cartog_refs to find usages of a symbol."),
         "cartog_refs" => Some("Next: use cartog_impact to assess blast radius, or cartog_callees to trace what a function calls."),
         "cartog_callees" => Some("Next: use cartog_refs to find callers, or cartog_impact to assess blast radius."),
@@ -502,8 +502,70 @@ fn strip_int_formats(value: &mut serde_json::Value) {
 /// structured data pass `None`).
 fn success_result(text: String, structured: Option<serde_json::Value>) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = structured;
+    result.structured_content = fit_messages(structured, mcp_max_bytes());
     result
+}
+
+/// What to do next, in `structuredContent`. Claude Code shows the model only that
+/// half, so a message kept in the text block alone never reaches it.
+const HINT_KEY: &str = "hint";
+/// Why the answer may be wrong or old, in `structuredContent`.
+const WARNING_KEY: &str = "warning";
+
+/// Set `key` on an object payload; an empty `message` or another shape changes nothing.
+fn with_message(
+    mut structured: Option<serde_json::Value>,
+    key: &str,
+    message: &str,
+) -> Option<serde_json::Value> {
+    if let Some(map) = structured.as_mut().and_then(|s| s.as_object_mut()) {
+        if !message.is_empty() {
+            map.insert(key.to_string(), message.into());
+        }
+    }
+    structured
+}
+
+/// Drop [`HINT_KEY`], then [`WARNING_KEY`], when they push the payload past `cap`.
+///
+/// A payload over the cap without them keeps both: dropping them would not fit it,
+/// and an oversized answer needs its notice most.
+fn fit_messages(structured: Option<serde_json::Value>, cap: usize) -> Option<serde_json::Value> {
+    let mut value = structured?;
+    let fits =
+        |v: &serde_json::Value| serde_json::to_string_pretty(v).map_or(0, |s| s.len()) <= cap;
+    if fits(&value) {
+        return Some(value);
+    }
+    let full = value.clone();
+    for key in [HINT_KEY, WARNING_KEY] {
+        if let Some(map) = value.as_object_mut() {
+            map.remove(key);
+        }
+        if fits(&value) {
+            return Some(value);
+        }
+    }
+    Some(full)
+}
+
+/// Whether the payload's result list is empty.
+fn found_nothing(structured: Option<&serde_json::Value>) -> bool {
+    ["results", "entries"].iter().any(|list| {
+        structured
+            .and_then(|s| s.get(list))
+            .and_then(|l| l.as_array())
+            .is_some_and(Vec::is_empty)
+    })
+}
+
+/// The next step after a miss; `None` when no other tool is likelier to answer.
+fn suggestion_after_miss(tool: &str) -> Option<&'static str> {
+    match tool {
+        "cartog_search" => Some("No symbol name matches. Try a shorter part of the name, or cartog_rag_search with a description of what the code does."),
+        "cartog_rag_search" | "cartog_context" => Some("Nothing matches. Rephrase with words the code would use, or try cartog_search with part of a symbol name."),
+        _ => None,
+    }
 }
 
 /// Trim a result list so its serialized (bare-array) form fits `budget` bytes,
@@ -807,7 +869,7 @@ fn did_you_mean_suffix(name: &str, candidates: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "\n\nNo symbol named '{name}' had results. Did you mean: {}? \
+        "No symbol named '{name}' had results. Did you mean: {}? \
          Use cartog_search to confirm the exact name.",
         printable(&candidates.join(", "))
     ))
@@ -835,6 +897,8 @@ fn tool_response_named(
         .has_indexed_files()
         .map_err(|e| mcp_err(format!("stats check failed: {e}")))?;
 
+    let structured = with_message(structured, WARNING_KEY, banner.trim_end());
+
     // Log AFTER the has_indexed_files probe succeeds and only when the index
     // is non-empty. An "Index is empty — run cartog_index first" response is
     // not a real query and shouldn't count toward `cartog stats --savings`.
@@ -850,10 +914,12 @@ fn tool_response_named(
                     .search(name, None, None, 5)
                     .map(|c| c.into_iter().map(|s| s.name).collect::<Vec<_>>())
                     .unwrap_or_default();
-                if let Some(suffix) = did_you_mean_suffix(name, &candidates) {
-                    let mut text = format!("{banner}{json}");
-                    text.push_str(&suffix);
-                    return Ok(success_result(text, structured));
+                if let Some(hint) = did_you_mean_suffix(name, &candidates) {
+                    let text = format!("{banner}{json}\n\n{hint}");
+                    return Ok(success_result(
+                        clamp_text(text, mcp_max_bytes()),
+                        with_message(structured, HINT_KEY, &hint),
+                    ));
                 }
             }
         }
@@ -864,19 +930,30 @@ fn tool_response_named(
     // Callers trim the result list to the byte budget before building both
     // `json` and `structured`, so an honest count of dropped items is known
     // up front (no byte-level guessing, and text/structured agree).
-    if omitted > 0 {
-        text.push_str(&format!(
-            "\n\n(Response truncated: {omitted} result(s) omitted to stay under the \
-             {cap}-byte cap. {hint})",
+    let structured = if omitted > 0 {
+        let notice = format!(
+            "Response truncated: {omitted} result(s) omitted to stay under the \
+             {cap}-byte cap. {hint}",
             cap = mcp_max_bytes(),
             hint = narrowing_hint_for(tool),
-        ));
+        );
+        text.push_str(&format!("\n\n({notice})"));
+        with_message(structured, HINT_KEY, &notice)
     } else if is_empty {
         text.push_str(&format!("\n\n({empty_hint})"));
-    } else if let Some(hint) = suggestions_for(tool) {
-        text.push_str("\n\n");
-        text.push_str(hint);
-    }
+        with_message(structured, HINT_KEY, empty_hint)
+    } else {
+        let hint = if found_nothing(structured.as_ref()) {
+            suggestion_after_miss(tool)
+        } else {
+            suggestions_for(tool)
+        };
+        if let Some(hint) = hint {
+            text.push_str("\n\n");
+            text.push_str(hint);
+        }
+        with_message(structured, HINT_KEY, hint.unwrap_or_default())
+    };
     // Prepend after truncation so the banner survives an oversized body.
     if !banner.is_empty() {
         text.insert_str(0, &banner);
@@ -1649,11 +1726,14 @@ impl CartogServer {
     fn instructions(&self) -> String {
         let federated_entry = match self.federated {
             Federation::Full => {
-                ", cartog_list_projects (for a question about a DIFFERENT repository on this \
-                 machine — then pass its name or root as `project` to the other cartog tools)"
+                ", cartog_search_all (which OTHER repository on this machine defines a symbol, or \
+                 with `semantic: true` which ones handle a topic), cartog_list_projects (for a \
+                 question about a DIFFERENT repository on this machine — then pass its name or \
+                 root as `project` to the other cartog tools)"
             }
             Federation::Names => {
-                ", cartog_list_projects (for a question about a DIFFERENT repository on this \
+                ", cartog_search_all (which OTHER repository on this machine defines a symbol), \
+                 cartog_list_projects (for a question about a DIFFERENT repository on this \
                  machine — it returns each project's db_path to pass as --db)"
             }
             Federation::Off => "",
@@ -1665,6 +1745,7 @@ impl CartogServer {
              Default entry points: cartog_map (orient in a new repo), \
              cartog_rag_search (find code by concept), cartog_search (look up an exact symbol name)\
              {federated_entry}. \
+             Once a symbol is located, cartog_refs lists its callers and usages: no grep needed. \
              Languages: Python, TypeScript/JavaScript, Rust, Go, Ruby, Java, PHP, Dart, Swift, Kotlin, C, C++, C#, Vue, Svelte, Astro, Markdown. \
              Frameworks: React, Vue, Svelte, Astro — JSX/SFC component-usage edges.\
              {workspace}{drift}",

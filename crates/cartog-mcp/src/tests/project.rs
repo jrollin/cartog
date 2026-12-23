@@ -605,11 +605,13 @@ async fn only_an_index_older_than_a_day_reports_its_age() {
     );
     let client = world.client(true).await;
 
-    let (old, _) = outline_of(&client, "billing").await.unwrap();
-    let (fresh, _) = outline_of(&client, "mono").await.unwrap();
+    let (old, old_value) = outline_of(&client, "billing").await.unwrap();
+    let (fresh, fresh_value) = outline_of(&client, "mono").await.unwrap();
 
     assert!(old.contains("Last indexed 3 day(s) ago."), "{old}");
     assert!(!fresh.contains("Last indexed"), "{fresh}");
+    assert_eq!(old_value["project"]["days_since_indexed"], 3);
+    assert!(fresh_value["project"].get("days_since_indexed").is_none());
 }
 
 #[tokio::test]
@@ -627,8 +629,10 @@ async fn an_empty_foreign_index_says_where_to_index() {
         if tool == "cartog_outline" {
             args["file"] = json!("svc.py");
         }
-        let (text, _) = call(&client, tool, args).await.unwrap();
+        let (text, structured) = call(&client, tool, args).await.unwrap();
         assert!(text.contains(&expected), "{tool}: {text}");
+        let hint = structured["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains(&expected), "{tool}: {structured}");
     }
 }
 
@@ -699,12 +703,15 @@ async fn the_watcher_banner_is_not_shown_on_another_projects_answer() {
     let client = connect(server).await;
     let banner = "the index is catching up";
 
-    let (own, _) = call(&client, "cartog_map", json!({})).await.unwrap();
+    let (own, own_value) = call(&client, "cartog_map", json!({})).await.unwrap();
     let args = json!({"project": "billing"});
-    let (foreign, _) = call(&client, "cartog_map", args).await.unwrap();
+    let (foreign, foreign_value) = call(&client, "cartog_map", args).await.unwrap();
 
     assert!(own.contains(banner), "{own}");
     assert!(!foreign.contains(banner), "{foreign}");
+    let warning = own_value["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(banner), "{own_value}");
+    assert!(foreign_value.get("warning").is_none(), "{foreign_value}");
 }
 
 #[test]
@@ -1005,6 +1012,124 @@ async fn stats_of_another_project_still_warns_about_its_oversized_wal() {
 
     assert!(text.contains("warning:"), "{text}");
     assert!(structured["wal_bytes"].as_u64().is_some(), "{structured}");
+    assert!(structured["warning"].is_string(), "{structured}");
+}
+
+/// Claude Code shows the model `structuredContent` only.
+#[tokio::test]
+async fn a_foreign_answer_says_to_keep_passing_the_project() {
+    let world = World::new();
+    let client = world.client(true).await;
+
+    let (_, structured) = outline_of(&client, "billing").await.unwrap();
+
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("same `project`"), "{structured}");
+}
+
+/// Two indexes can share a root, so only `db_path` names the one that matched.
+#[tokio::test]
+async fn a_match_is_followed_up_in_the_index_it_came_from() {
+    let world = World::new();
+    let twin = world.base.join("twin/.cartog/db.sqlite");
+    index_project(&world.base.join("twin"), "twin");
+    let facts = cartog_registry::ProjectFacts::identity_only(twin, world.base.join("billing"));
+    cartog_registry::record_project_at(&world.registry, &facts);
+    let client = world.client(true).await;
+
+    let args = json!({"query": "twin_charge"});
+    let (text, found) = call(&client, "cartog_search_all", args).await.unwrap();
+    let db_path = found["projects"][0]["db_path"].as_str().unwrap();
+    let args = json!({"name": "twin_charge", "project": db_path});
+    let (_, refs) = call(&client, "cartog_refs", args).await.unwrap();
+
+    assert!(text.contains(&format!("project: {db_path}")), "{text}");
+    assert!(!refs["results"].as_array().unwrap().is_empty(), "{refs}");
+}
+
+/// `project` is refused under names-only access, so the hint must not name it.
+#[tokio::test]
+async fn a_names_only_server_never_suggests_the_project_argument() {
+    let world = World::new();
+    let client = connect(world.server(false).with_federated(Federation::Names)).await;
+
+    let args = json!({"query": "billing_charge"});
+    let (_, structured) = call(&client, "cartog_search_all", args).await.unwrap();
+
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("cartog refs <symbol> --db"), "{structured}");
+    assert!(!hint.contains("`project`"), "{structured}");
+}
+
+#[tokio::test]
+async fn the_project_list_says_how_to_use_it_in_structured_content() {
+    let world = World::new();
+    let client = world.client(true).await;
+
+    let (_, structured) = call(&client, "cartog_list_projects", json!({}))
+        .await
+        .unwrap();
+
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("as `project`"), "{structured}");
+    let names = structured["projects"].to_string();
+    assert!(names.contains("billing"), "{structured}");
+}
+
+#[tokio::test]
+async fn a_miss_suggests_another_way_to_search() {
+    let world = World::new();
+    let client = world.client(true).await;
+
+    let args = json!({"query": "zzqxnomatch"});
+    let (_, structured) = call(&client, "cartog_search", args).await.unwrap();
+
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("cartog_rag_search"), "{structured}");
+    assert!(!hint.contains("cartog_refs"), "{structured}");
+}
+
+#[tokio::test]
+async fn a_copied_index_warns_in_structured_content() {
+    let world = World::new();
+    mark_seeded(&world.base.join("own"));
+    mark_seeded(&world.base.join("billing"));
+    let client = world.client(true).await;
+    let own_fix = "Run cartog_index".to_string();
+    let foreign_fix = format!("`cartog index .` in {}", world.path("billing"));
+
+    for (tool, args, fix) in [
+        ("cartog_map", json!({}), &own_fix),
+        ("cartog_stats", json!({}), &own_fix),
+        ("cartog_map", json!({"project": "billing"}), &foreign_fix),
+        ("cartog_stats", json!({"project": "billing"}), &foreign_fix),
+    ] {
+        let (_, structured) = call(&client, tool, args).await.unwrap();
+        let warning = structured["warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("copied from the main checkout"),
+            "{tool}: {structured}"
+        );
+        assert!(warning.contains(fix.as_str()), "{tool}: {structured}");
+    }
+}
+
+#[tokio::test]
+async fn a_cross_project_match_points_at_refs() {
+    let world = World::new();
+    let client = world.client(true).await;
+
+    let (text, structured) = call(
+        &client,
+        "cartog_search_all",
+        json!({"query": "billing_charge"}),
+    )
+    .await
+    .unwrap();
+
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("cartog_refs"), "{structured}");
+    assert!(text.contains(hint), "{text}");
 }
 
 #[tokio::test]

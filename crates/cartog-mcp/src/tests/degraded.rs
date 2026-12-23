@@ -88,6 +88,8 @@ async fn degraded_stats_reports_degraded_state() {
         Some(true),
         "structured stats must set degraded=true"
     );
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("no index yet"), "{structured}");
 }
 
 /// No degraded surface may claim the config is *absent*. A present-but-rejected

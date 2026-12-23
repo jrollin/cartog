@@ -57,9 +57,14 @@ impl CartogServer {
     ) -> Result<CallToolResult, McpError> {
         let db_path = self.db_path.clone();
         let federation = self.federation();
+        let registry = self.registry.clone();
         tokio::task::spawn_blocking(move || {
             debug!("list_projects");
-            let listing = cartog_registry::list_projects(cartog_db::CURRENT_SCHEMA_VERSION);
+            let version = cartog_db::CURRENT_SCHEMA_VERSION;
+            let listing = match &registry {
+                Some(path) => cartog_registry::list_projects_at(path, None, version),
+                None => cartog_registry::list_projects(version),
+            };
             let mut result = build_result(&listing, &db_path);
 
             // Trim at the element level, then render — so the text block and
@@ -72,16 +77,13 @@ impl CartogServer {
             // tool exists for, so the list is genuinely unbounded in principle.
             let omitted = trim_to_budget(&mut result);
 
-            let mut text = render_projects(&result, federation);
-            if omitted > 0 {
-                // Say so rather than silently showing a subset: an agent
-                // concluding "that's every project" would route wrongly.
-                text.push_str(&format!(
-                    "\n({omitted} more project(s) omitted to fit the response budget.)\n"
-                ));
-            }
+            let hint = projects_hint(&result, omitted, federation);
+            let text = format!("{}{hint}\n", render_projects(&result, federation));
             let structured = serde_json::to_value(&result).ok();
-            Ok(success_result(text, structured))
+            Ok(success_result(
+                text,
+                with_message(structured, HINT_KEY, &hint),
+            ))
         })
         .await
         .map_err(|e| mcp_err(format!("list_projects task panicked: {e}")))?
@@ -191,17 +193,32 @@ fn describe_line(p: &ProjectEntry) -> String {
     }
 }
 
-/// Human-readable rendering, kept compact: an agent pays for every token.
-fn render_projects(result: &ListProjectsResult, federation: Federation) -> String {
+/// How to use the list, or why it is empty.
+fn projects_hint(result: &ListProjectsResult, omitted: usize, federation: Federation) -> String {
     if !result.registry_available {
         return "No project registry on this machine — nothing else has been indexed yet, \
-                or the registry is disabled (CARTOG_REGISTRY).\n"
+                or the registry is disabled (CARTOG_REGISTRY)."
             .to_string();
     }
-    if result.projects.is_empty() {
-        return "No other cartog-indexed projects on this machine.\n".to_string();
-    }
+    // Say so rather than silently showing a subset: an agent concluding
+    // "that's every project" would route wrongly.
+    let cut = if omitted > 0 {
+        format!("{omitted} more project(s) omitted to fit the response budget. ")
+    } else if result.projects.is_empty() {
+        return "No other cartog-indexed projects on this machine.".to_string();
+    } else {
+        String::new()
+    };
+    let reach = if federation.reads_code() {
+        "Query another project by passing its name or root as `project` to a cartog tool."
+    } else {
+        "Query another project by passing its db_path as --db to a cartog CLI command."
+    };
+    format!("{cut}{reach}")
+}
 
+/// Human-readable rendering, kept compact: an agent pays for every token.
+fn render_projects(result: &ListProjectsResult, federation: Federation) -> String {
     let mut out = String::new();
     for p in &result.projects {
         let langs = if p.languages.is_empty() {
@@ -249,11 +266,9 @@ fn render_projects(result: &ListProjectsResult, federation: Federation) -> Strin
             out.push_str(&format!("  --db {}\n", printable(&p.db_path)));
         }
     }
-    out.push_str(if federation.reads_code() {
-        "\nQuery another project by passing its name or root as `project` to a cartog tool.\n"
-    } else {
-        "\nQuery another project by passing its --db path to a cartog CLI command.\n"
-    });
+    if !out.is_empty() {
+        out.push('\n');
+    }
     out
 }
 
@@ -262,7 +277,8 @@ mod tests {
     use super::*;
 
     fn render_projects_full(result: &ListProjectsResult) -> String {
-        render_projects(result, Federation::Full)
+        let hint = projects_hint(result, 0, Federation::Full);
+        format!("{}{hint}\n", render_projects(result, Federation::Full))
     }
 
     #[test]
@@ -422,6 +438,26 @@ mod tests {
             structured.len(),
             crate::mcp_max_bytes()
         );
+    }
+
+    #[test]
+    fn the_hint_says_the_list_was_cut_and_how_to_use_it() {
+        let mut result = ListProjectsResult {
+            registry_available: true,
+            projects: vec![entry("billing", false)],
+        };
+
+        let cut = projects_hint(&result, 22, Federation::Full);
+        assert!(cut.contains("22 more project(s) omitted"), "{cut}");
+        assert!(cut.contains("as `project`"), "{cut}");
+
+        let names_only = projects_hint(&result, 0, Federation::Names);
+        assert!(names_only.contains("--db"), "{names_only}");
+        assert!(!names_only.contains("`project`"), "{names_only}");
+
+        result.registry_available = false;
+        let none = projects_hint(&result, 0, Federation::Full);
+        assert!(none.contains("No project registry"), "{none}");
     }
 
     /// The same shape, scaled until the trim must act.

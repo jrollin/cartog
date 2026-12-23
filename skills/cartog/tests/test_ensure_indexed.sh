@@ -1660,13 +1660,86 @@ test_no_toml_non_tty_exits_silently() {
         echo "  PASS: no deferral hint on non-TTY"
         PASS=$((PASS + 1))
     fi
-    if [ -s "$CARTOG_TEST_LOG" ]; then
-        echo "  FAIL: cartog commands ran on non-TTY missing-toml session" >&2
-        FAIL=$((FAIL + 1))
-    else
-        echo "  PASS: no cartog commands ran"
-        PASS=$((PASS + 1))
-    fi
+    assert_eq "nothing is printed" "" "$output"
+    assert_eq "no cartog command ran" "" "$(cat "$CARTOG_TEST_LOG")"
+    teardown
+}
+
+# A cartog whose `stats` prints what the real one prints in a workspace folder.
+# The Rust side pins the same wording (consent_gate_test.rs).
+create_workspace_cartog() {
+    local version="${1:-0.39.0}"
+    {
+        echo '#!/usr/bin/env bash'
+        echo "[ \"\$1\" = --version ] && { echo 'cartog $version'; exit 0; }"
+    } > "$TEST_DIR/bin/cartog"
+    cat >> "$TEST_DIR/bin/cartog" <<'MOCK'
+echo "$@" >> "$CARTOG_TEST_LOG"
+if [ "$1" = "stats" ]; then
+    echo "Files:    0"
+    echo "Index is empty: this folder has no index of its own but holds 76 indexed project(s): a, holds 999 indexed project(s) and 74 more."
+fi
+MOCK
+    chmod +x "$TEST_DIR/bin/cartog"
+    rm -f "$TEST_DIR/workdir/.cartog.toml"
+}
+
+test_workspace_folder_is_announced_with_the_option_on() {
+    echo "TEST: workspace folder + federated option on -> names the cross-project tools"
+    setup
+    create_workspace_cartog
+
+    local output
+    output=$(CLAUDE_PLUGIN_OPTION_FEDERATED=true run_ensure_indexed)
+
+    assert_contains "counts the projects" "holds 76 indexed project(s)" "$output"
+    assert_contains "names the project argument" 'pass `project`' "$output"
+    assert_contains "names the search across projects" "cartog_search_all" "$output"
+    assert_not_contains "does not claim the option is off" "option is off" "$output"
+    assert_eq "never indexes the folder" "stats" "$(cat "$CARTOG_TEST_LOG")"
+    teardown
+}
+
+test_workspace_folder_is_announced_with_the_option_off() {
+    echo "TEST: workspace folder + federated option off -> CLI route and how to enable"
+    setup
+    create_workspace_cartog
+
+    local output
+    output=$(CLAUDE_PLUGIN_OPTION_FEDERATED=false run_ensure_indexed)
+
+    assert_contains "counts the projects" "holds 76 indexed project(s)" "$output"
+    assert_contains "says how to turn it on" '"Cross-project tools" option is off' "$output"
+    assert_contains "gives the shell route" "cartog search <name> --all --under ." "$output"
+    assert_not_contains "names no hidden tool" "cartog_search_all" "$output"
+    teardown
+}
+
+# `cartog stats` before 0.30.2 creates an index, which then counts as consent.
+test_old_binary_is_never_probed_for_a_workspace() {
+    echo "TEST: workspace folder + binary older than 0.39.0 -> no probe"
+    setup
+    create_workspace_cartog "0.30.1"
+
+    local output
+    output=$(run_ensure_indexed)
+
+    assert_eq "nothing is printed" "" "$output"
+    assert_eq "no cartog command ran" "" "$(cat "$CARTOG_TEST_LOG")"
+    teardown
+}
+
+test_git_repo_is_never_announced_as_a_workspace() {
+    echo "TEST: unconfigured git repo -> no workspace line, no probe"
+    setup
+    create_workspace_cartog
+    git -C "$TEST_DIR/workdir" init -q
+
+    local output
+    output=$(run_ensure_indexed)
+
+    assert_eq "nothing is printed" "" "$output"
+    assert_eq "no cartog command ran" "" "$(cat "$CARTOG_TEST_LOG")"
     teardown
 }
 
@@ -2365,6 +2438,14 @@ echo ""
 test_new_layout_wins_over_legacy
 echo ""
 test_no_toml_non_tty_exits_silently
+echo ""
+test_workspace_folder_is_announced_with_the_option_on
+echo ""
+test_workspace_folder_is_announced_with_the_option_off
+echo ""
+test_old_binary_is_never_probed_for_a_workspace
+echo ""
+test_git_repo_is_never_announced_as_a_workspace
 echo ""
 test_no_toml_auto_init_env_proceeds_with_index
 echo ""

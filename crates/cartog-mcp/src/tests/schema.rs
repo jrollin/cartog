@@ -160,6 +160,85 @@ fn tool_response_attaches_structured_content_under_budget() {
     assert_eq!(result.content.len(), 1, "text block retained");
 }
 
+/// The hint of a one-item `cartog_search` response, in the half Claude Code shows.
+fn structured_hint(db: &Database, omitted: usize) -> String {
+    let structured = Some(serde_json::json!({ "results": ["x"] }));
+    let result = tool_response(
+        db,
+        "nothing indexed here",
+        "[\"x\"]".to_string(),
+        structured,
+        "cartog_search",
+        omitted,
+        None,
+    )
+    .expect("response");
+    let hint = result.structured_content.expect("structured")["hint"]
+        .as_str()
+        .expect("hint")
+        .to_string();
+    let text = &result.content[0].as_text().expect("text").text;
+    assert!(text.contains(&hint), "both halves carry it: {text}");
+    hint
+}
+
+#[test]
+fn the_next_step_reaches_structured_content() {
+    let hint = structured_hint(&populated_memory_db(), 0);
+    assert!(hint.contains("cartog_refs"), "{hint}");
+}
+
+#[test]
+fn an_empty_context_bundle_does_not_mention_a_returned_symbol() {
+    let result = tool_response(
+        &populated_memory_db(),
+        "",
+        "{}".to_string(),
+        Some(serde_json::json!({ "task": "x", "entries": [] })),
+        "cartog_context",
+        0,
+        None,
+    )
+    .expect("response");
+
+    let structured = result.structured_content.expect("structured");
+    let hint = structured["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("cartog_search"), "{structured}");
+    assert!(!hint.contains("returned symbol"), "{structured}");
+}
+
+#[test]
+fn messages_are_dropped_when_they_alone_break_the_cap() {
+    let value = |results: serde_json::Value| serde_json::json!({ "results": results, "hint": "h".repeat(200), "warning": "w".repeat(100) });
+    let keys = |v: Option<serde_json::Value>| -> Vec<String> {
+        v.unwrap().as_object().unwrap().keys().cloned().collect()
+    };
+
+    let empty = value(serde_json::json!([]));
+    assert_eq!(keys(fit_messages(Some(empty.clone()), 1000)).len(), 3);
+    assert_eq!(
+        keys(fit_messages(Some(empty.clone()), 200)),
+        ["results", "warning"],
+        "the hint goes first"
+    );
+    assert_eq!(keys(fit_messages(Some(empty), 50)), ["results"]);
+
+    let oversized = value(serde_json::json!(["x".repeat(500)]));
+    assert_eq!(keys(fit_messages(Some(oversized), 200)).len(), 3);
+}
+
+#[test]
+fn a_truncation_notice_reaches_structured_content() {
+    let hint = structured_hint(&populated_memory_db(), 3);
+    assert!(hint.contains("3 result(s) omitted"), "{hint}");
+}
+
+#[test]
+fn the_empty_index_advice_reaches_structured_content() {
+    let empty = Database::open_memory().expect("db");
+    assert_eq!(structured_hint(&empty, 0), "nothing indexed here");
+}
+
 /// `fit_to_budget` keeps a whole list that already fits, and drops trailing
 /// items (reporting the count) when the serialized form exceeds the budget.
 /// This is the element-level bound that keeps both the text block and the
