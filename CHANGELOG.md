@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.40.0] - 2026-12-23
+
+### Bug Fixes
+
+- **mcp**: Show next steps and warnings to clients that read structured content only ([`abb1a95`](https://github.com/jrollin/cartog/commit/abb1a9537fec43e8a4cbaf6f254586fdfd98697e))
+- **mcp**: Follow a cross-project match in the index it came from ([`2a08524`](https://github.com/jrollin/cartog/commit/2a085245909448c213d805604c6f84d879005b24))
+
 ## [0.39.0] - 2026-12-22
 
 ### Bug Fixes
