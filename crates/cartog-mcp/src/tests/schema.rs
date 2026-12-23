@@ -208,6 +208,26 @@ fn an_empty_context_bundle_does_not_mention_a_returned_symbol() {
 }
 
 #[test]
+fn messages_are_dropped_when_they_alone_break_the_cap() {
+    let value = |results: serde_json::Value| serde_json::json!({ "results": results, "hint": "h".repeat(200), "warning": "w".repeat(100) });
+    let keys = |v: Option<serde_json::Value>| -> Vec<String> {
+        v.unwrap().as_object().unwrap().keys().cloned().collect()
+    };
+
+    let empty = value(serde_json::json!([]));
+    assert_eq!(keys(fit_messages(Some(empty.clone()), 1000)).len(), 3);
+    assert_eq!(
+        keys(fit_messages(Some(empty.clone()), 200)),
+        ["results", "warning"],
+        "the hint goes first"
+    );
+    assert_eq!(keys(fit_messages(Some(empty), 50)), ["results"]);
+
+    let oversized = value(serde_json::json!(["x".repeat(500)]));
+    assert_eq!(keys(fit_messages(Some(oversized), 200)).len(), 3);
+}
+
+#[test]
 fn a_truncation_notice_reaches_structured_content() {
     let hint = structured_hint(&populated_memory_db(), 3);
     assert!(hint.contains("3 result(s) omitted"), "{hint}");

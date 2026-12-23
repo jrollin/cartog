@@ -502,7 +502,7 @@ fn strip_int_formats(value: &mut serde_json::Value) {
 /// structured data pass `None`).
 fn success_result(text: String, structured: Option<serde_json::Value>) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = structured;
+    result.structured_content = fit_messages(structured, mcp_max_bytes());
     result
 }
 
@@ -524,6 +524,29 @@ fn with_message(
         }
     }
     structured
+}
+
+/// Drop [`HINT_KEY`], then [`WARNING_KEY`], when they push the payload past `cap`.
+///
+/// A payload over the cap without them keeps both: dropping them would not fit it,
+/// and an oversized answer needs its notice most.
+fn fit_messages(structured: Option<serde_json::Value>, cap: usize) -> Option<serde_json::Value> {
+    let mut value = structured?;
+    let fits =
+        |v: &serde_json::Value| serde_json::to_string_pretty(v).map_or(0, |s| s.len()) <= cap;
+    if fits(&value) {
+        return Some(value);
+    }
+    let full = value.clone();
+    for key in [HINT_KEY, WARNING_KEY] {
+        if let Some(map) = value.as_object_mut() {
+            map.remove(key);
+        }
+        if fits(&value) {
+            return Some(value);
+        }
+    }
+    Some(full)
 }
 
 /// Whether the payload's result list is empty.
@@ -894,7 +917,7 @@ fn tool_response_named(
                 if let Some(hint) = did_you_mean_suffix(name, &candidates) {
                     let text = format!("{banner}{json}\n\n{hint}");
                     return Ok(success_result(
-                        text,
+                        clamp_text(text, mcp_max_bytes()),
                         with_message(structured, HINT_KEY, &hint),
                     ));
                 }

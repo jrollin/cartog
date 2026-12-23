@@ -23,9 +23,9 @@ cd ~/work/orders && cartog init && cartog index --rag
 `--rag` also builds the embeddings used by semantic search. Drop it for keyword search only.
 
 Do not run `cartog init` or `cartog index` in `~/work`. That would put every repository into one
-graph. cartog does not advise it there: it lists the indexed projects and how to reach them. The
-Claude Code plugin tells the agent the same at session start, so it can use cartog from its first
-search.
+graph. cartog does not advise it there: it lists the indexed projects and how to reach them. With
+cartog 0.39.0 or later, the Claude Code plugin also tells the agent at session start how many there
+are and how to query them. `cartog projects list` names them.
 
 ### 2. Turn on cross-project access
 
@@ -38,7 +38,7 @@ README text.
 | Any MCP client | Start the server with `cartog serve --federated` | Full |
 | One project | Add `[mcp] federated = true` to its `.cartog.toml` | Names only: list projects and search symbol names (no signatures or docstrings) |
 
-Steps 3 and the semantic search of step 4 need full access.
+Step 3, and in step 4 the semantic search and the `project` argument, need full access.
 
 Restart the client so it reads the tool list again.
 
@@ -66,10 +66,17 @@ cartog_search_all { "query": "CreateOrder" }
 cartog_search_all { "query": "retry a failed payment", "semantic": true }
 ```
 
-Then ask who uses what you found, in that project:
+Then ask who uses what you found, in that project. Pass its `db_path` from the result: two indexes
+can share a root.
 
 ```text
-cartog_refs { "name": "CreateOrder", "project": "~/work/orders" }
+cartog_refs { "name": "CreateOrder", "project": "~/work/orders/.cartog/db.sqlite" }
+```
+
+With names-only access, ask in a shell instead:
+
+```bash
+cartog refs CreateOrder --db ~/work/orders/.cartog/db.sqlite
 ```
 
 The first search matches symbol names. The second searches by meaning, see

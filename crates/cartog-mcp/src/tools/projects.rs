@@ -57,9 +57,14 @@ impl CartogServer {
     ) -> Result<CallToolResult, McpError> {
         let db_path = self.db_path.clone();
         let federation = self.federation();
+        let registry = self.registry.clone();
         tokio::task::spawn_blocking(move || {
             debug!("list_projects");
-            let listing = cartog_registry::list_projects(cartog_db::CURRENT_SCHEMA_VERSION);
+            let version = cartog_db::CURRENT_SCHEMA_VERSION;
+            let listing = match &registry {
+                Some(path) => cartog_registry::list_projects_at(path, None, version),
+                None => cartog_registry::list_projects(version),
+            };
             let mut result = build_result(&listing, &db_path);
 
             // Trim at the element level, then render — so the text block and

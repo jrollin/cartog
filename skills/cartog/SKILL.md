@@ -45,7 +45,7 @@ If `cartog init` returns non-zero (rare, usually a filesystem permission issue),
 
 **MCP server while config-less.** The plugin runs `cartog serve --watch`, which never refuses, on a config-less, un-indexed repo it starts **degraded**: no `.cartog/` is created, read tools return empty, and the write tools refuse with a "run `cartog init`" message. `cartog_stats` shows `"degraded": true`. If a tool reports the degraded state, tell the user to run `cartog init` (after asking). Once they do, the watcher **pre-builds** the index, but the **running** MCP server stays degraded until Claude Code is relaunched, at which point the freshly-built index loads. There is no live in-place upgrade.
 
-**Non-interactive sessions** (CI, piped): cartog's SessionStart hook exits silently when no `.cartog.toml` is present (and no index exists), except in a workspace folder, where it names the way to the indexed projects. Setting `CARTOG_AUTO_INIT=1` bypasses the gate and indexes with defaults.
+**Non-interactive sessions** (CI, piped): cartog's SessionStart hook exits silently when no `.cartog.toml` is present (and no index exists), except in a workspace folder, where it says how to query the indexed projects (cartog 0.39.0 or later). Setting `CARTOG_AUTO_INIT=1` bypasses the gate and indexes with defaults.
 
 ### Running cartog commands while MCP is alive
 
@@ -138,7 +138,7 @@ If the project uses a remote embedding provider (`.cartog.toml` has `[embedding]
 The plugin's SessionStart hook handles install + indexing automatically:
 
 - **Missing binary**: install runs in the background; MCP tools become available on the next session. The user can type `/cartog-install` to install synchronously, or to retry on failure.
-- **Binary present, no `.cartog.toml` and no existing index**: on an interactive session, the hook prints a hint pointing at `cartog init`. On a non-interactive session it exits silently. In a workspace folder, on any session, it says how to query the indexed projects instead. It does **not** index, the consent gate keeps a config-less, never-indexed repo untouched. See "Fresh-repo handling" above for the agent flow.
+- **Binary present, no `.cartog.toml` and no existing index**: on an interactive session, the hook prints a hint pointing at `cartog init`. On a non-interactive session it exits silently. In a workspace folder, on any session, it says how to query the indexed projects instead (cartog 0.39.0 or later). It does **not** index, the consent gate keeps a config-less, never-indexed repo untouched. See "Fresh-repo handling" above for the agent flow.
 - **Binary present, `.cartog.toml` OR an existing `.cartog/db.sqlite`**: the hook runs `cartog index .` (foreground, typically <1s incremental) then forks `cartog rag setup` + `cartog rag index` in the background. An existing index is itself consent, so re-indexing keeps working even without a config.
 
 If `cartog --version` fails (binary missing, broken install, wrong architecture), tell the user to run `/cartog-install` and explain it installs the cartog binary that matches the plugin version.

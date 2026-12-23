@@ -17,8 +17,8 @@ use super::path::{canonical, expand_tilde};
 use super::resolve_project;
 use crate::federation::ENABLE_CODE_ACCESS;
 use crate::{
-    clamp_text, mcp_err, mcp_max_bytes, normalize_path, CallToolResult, Federation, HINT_KEY,
-    SEED_BANNER, SEED_FIX, WARNING_KEY,
+    clamp_text, fit_messages, mcp_err, mcp_max_bytes, normalize_path, CallToolResult, Federation,
+    HINT_KEY, SEED_BANNER, SEED_FIX, WARNING_KEY,
 };
 
 const DAY_SECS: i64 = 86_400;
@@ -353,6 +353,7 @@ impl Target {
             }
             map.insert("project".to_string(), project);
         }
+        result.structured_content = fit_messages(result.structured_content.take(), mcp_max_bytes());
         result
     }
 }

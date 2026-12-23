@@ -1677,7 +1677,7 @@ create_workspace_cartog() {
 echo "$@" >> "$CARTOG_TEST_LOG"
 if [ "$1" = "stats" ]; then
     echo "Files:    0"
-    echo "Index is empty: this folder has no index of its own but holds 76 indexed project(s): a, b and 74 more."
+    echo "Index is empty: this folder has no index of its own but holds 76 indexed project(s): a, holds 999 indexed project(s) and 74 more."
 fi
 MOCK
     chmod +x "$TEST_DIR/bin/cartog"

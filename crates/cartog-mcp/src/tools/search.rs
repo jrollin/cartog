@@ -329,7 +329,7 @@ impl CartogServer {
                        default it finds a symbol by name: a sibling service, a shared library. \
                        Set `semantic: true` for a natural-language question when the project is \
                        unknown ('which repo handles canary rollouts?'), then drill in by passing \
-                       the matching project's root as `project` to the other cartog tools. Narrow \
+                       the matching project's db_path as `project` to the other cartog tools. Narrow \
                        with `under` (a directory subtree) or `lang`. Results are grouped per \
                        project and ranked within it — cross-project relevance is NOT comparable, \
                        so there is no merged ranking. semantic=true orders the projects by their \
@@ -698,7 +698,7 @@ pub(crate) fn render_search_all(
             ));
         }
         if federation.reads_code() {
-            out.push_str(&format!("  project: {}\n", printable(&p.root)));
+            out.push_str(&format!("  project: {}\n", printable(&p.db_path)));
         } else {
             out.push_str(&format!("  --db {}\n", printable(&p.db_path)));
         }
@@ -714,7 +714,7 @@ pub(crate) fn search_all_hint(
 ) -> Option<&'static str> {
     if !result.projects.is_empty() {
         return Some(if federation.reads_code() {
-            "Next: pass a project's `root` as `project` to cartog_refs (instead of grep) to find \
+            "Next: pass a project's `db_path` as `project` to cartog_refs (instead of grep) to find \
              who calls or uses a symbol there, or to cartog_context to see how it works."
         } else {
             "Next: run `cartog refs <symbol> --db <db_path>` in a shell to find who calls or uses \

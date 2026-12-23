@@ -517,7 +517,7 @@ announce_workspace() {
     version="$(cartog --version 2>/dev/null | head -n 1 | sed -E 's/^cartog ([^ ]+).*/\1/')" || version=""
     [ -n "$version" ] || return 1
     if version_lt "$version" "0.39.0"; then return 1; fi
-    count="$(cartog stats 2>/dev/null | sed -n 's/.*holds \([0-9][0-9]*\) indexed project(s).*/\1/p' | head -n 1)" || count=""
+    count="$(cartog stats 2>/dev/null | sed -n 's/^Index is empty: this folder has no index of its own but holds \([0-9][0-9]*\) indexed project(s).*/\1/p' | head -n 1)" || count=""
     [ -n "$count" ] || return 1
     echo "cartog: this folder has no index of its own but holds $count indexed project(s). Use cartog, not grep, to find and trace code in them."
     # Claude Code exports the plugin's `federated` option to its hooks.

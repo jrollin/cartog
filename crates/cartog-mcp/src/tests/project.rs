@@ -1027,6 +1027,26 @@ async fn a_foreign_answer_says_to_keep_passing_the_project() {
     assert!(hint.contains("same `project`"), "{structured}");
 }
 
+/// Two indexes can share a root, so only `db_path` names the one that matched.
+#[tokio::test]
+async fn a_match_is_followed_up_in_the_index_it_came_from() {
+    let world = World::new();
+    let twin = world.base.join("twin/.cartog/db.sqlite");
+    index_project(&world.base.join("twin"), "twin");
+    let facts = cartog_registry::ProjectFacts::identity_only(twin, world.base.join("billing"));
+    cartog_registry::record_project_at(&world.registry, &facts);
+    let client = world.client(true).await;
+
+    let args = json!({"query": "twin_charge"});
+    let (text, found) = call(&client, "cartog_search_all", args).await.unwrap();
+    let db_path = found["projects"][0]["db_path"].as_str().unwrap();
+    let args = json!({"name": "twin_charge", "project": db_path});
+    let (_, refs) = call(&client, "cartog_refs", args).await.unwrap();
+
+    assert!(text.contains(&format!("project: {db_path}")), "{text}");
+    assert!(!refs["results"].as_array().unwrap().is_empty(), "{refs}");
+}
+
 /// `project` is refused under names-only access, so the hint must not name it.
 #[tokio::test]
 async fn a_names_only_server_never_suggests_the_project_argument() {
@@ -1052,6 +1072,8 @@ async fn the_project_list_says_how_to_use_it_in_structured_content() {
 
     let hint = structured["hint"].as_str().unwrap_or_default();
     assert!(hint.contains("as `project`"), "{structured}");
+    let names = structured["projects"].to_string();
+    assert!(names.contains("billing"), "{structured}");
 }
 
 #[tokio::test]

@@ -166,7 +166,7 @@ pub(crate) fn render_semantic(result: &SearchAllResult, query: &str) -> String {
                 out.push_str(&format!("      {}\n", printable(line)));
             }
         }
-        out.push_str(&format!("  project: {}\n", printable(&p.root)));
+        out.push_str(&format!("  project: {}\n", printable(&p.db_path)));
     }
     if result.more_projects > 0 {
         out.push_str(&format!(

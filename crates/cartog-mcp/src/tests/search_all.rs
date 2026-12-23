@@ -464,7 +464,10 @@ fn one_match() -> SearchAllResult {
 fn a_match_points_at_refs_in_that_project() {
     let hint = search_all_hint(&one_match(), Federation::Full).expect("hint");
 
-    assert!(hint.contains("`project` to cartog_refs"), "{hint}");
+    assert!(
+        hint.contains("`db_path` as `project` to cartog_refs"),
+        "{hint}"
+    );
 }
 
 /// Names-only access has no `project` argument to pass.
