@@ -15,6 +15,8 @@ use cartog_rag::search::KindFilter;
 
 /// How many project names each list in a `cartog_search_all` response carries.
 const MAX_NAMED_PROJECTS: usize = 10;
+const NO_REGISTRY: &str = "No project registry on this machine, so there are no other projects to \
+    search. Nothing has been indexed yet, or CARTOG_REGISTRY is disabled.";
 /// Longest `unreadable` entry, so a long root cause cannot eat the response budget.
 const MAX_UNREADABLE_CHARS: usize = 200;
 
@@ -140,8 +142,12 @@ impl CartogServer {
                 serde_json::to_string_pretty(&result)
             }
             .map_err(|e| mcp_err(format!("serialization failed: {e}")))?;
-            let structured = Some(value);
             let seeded = seed_banner(&db).unwrap_or_default();
+            let warnings = [
+                seeded.trim_end(),
+                wal_warning.as_deref().unwrap_or_default(),
+            ];
+            let structured = with_message(Some(value), WARNING_KEY, warnings.join(" ").trim());
             // cartog_stats bypasses tool_response_named so it must log itself
             // — otherwise MCP-side stats calls disappear from
             // `cartog stats --savings`. Skip the write when degraded (the
@@ -153,15 +159,23 @@ impl CartogServer {
             // Lead with a plain-text degraded banner so a human reading the
             // tool result sees the "no index yet" state, not just empty counts.
             if let Some(advice) = workspace {
+                let structured = with_message(structured, HINT_KEY, &advice);
                 return Ok(success_result(format!("{advice}\n{json}"), structured));
             }
             if foreign {
-                let hint = match &wal_warning {
-                    _ if empty => format!("{}\n", t.empty_hint()),
-                    Some(w) => format!("warning: {w}\n"),
-                    None => String::new(),
-                };
-                return Ok(success_result(format!("{seeded}{hint}{json}"), structured));
+                if empty {
+                    let hint = t.empty_hint();
+                    let structured = with_message(structured, HINT_KEY, &hint);
+                    return Ok(success_result(
+                        format!("{seeded}{hint}\n{json}"),
+                        structured,
+                    ));
+                }
+                let warning = wal_warning.map_or_else(String::new, |w| format!("warning: {w}\n"));
+                return Ok(success_result(
+                    format!("{seeded}{warning}{json}"),
+                    structured,
+                ));
             }
             if degraded {
                 // Mirrors `refuse_if_degraded`: deliberately does not claim the
@@ -173,8 +187,9 @@ impl CartogServer {
                     not indexed. Run `cartog init` to opt in (the index loads on the next \
                     Claude Code launch), or set CARTOG_AUTO_INIT=1. If a .cartog.toml does \
                     exist, check stderr for the config error it reported — fix that and \
-                    relaunch.\n";
-                return Ok(success_result(format!("{banner}{json}"), structured));
+                    relaunch.";
+                let structured = with_message(structured, HINT_KEY, banner);
+                return Ok(success_result(format!("{banner}\n{json}"), structured));
             }
             let text = match wal_warning {
                 Some(w) => format!("warning: {w}\n{json}"),
@@ -382,14 +397,12 @@ impl CartogServer {
             if !listing.available {
                 // A distinct, honest answer: there is no registry, which is not
                 // the same as "no other project matched".
-                let empty = SearchAllResult::default();
-                let structured = serde_json::to_value(&empty).ok();
-                return Ok(success_result(
-                    "No project registry on this machine, so there are no other projects to \
-                     search. Nothing has been indexed yet, or CARTOG_REGISTRY is disabled.\n"
-                        .to_string(),
-                    structured,
-                ));
+                let none = SearchAllResult {
+                    hint: Some(NO_REGISTRY.to_string()),
+                    ..Default::default()
+                };
+                let structured = serde_json::to_value(&none).ok();
+                return Ok(success_result(format!("{NO_REGISTRY}\n"), structured));
             }
 
             let (candidates, skipped) = select_fanout_candidates(
@@ -441,7 +454,8 @@ impl CartogServer {
                 }
             }
 
-            let result = assemble_search_all(projects, unreadable, skipped, queried);
+            let mut result = assemble_search_all(projects, unreadable, skipped, queried);
+            result.hint = search_all_hint(&result, federation).map(str::to_string);
             let text = render_search_all(&result, &params.query, federation);
             let structured = serde_json::to_value(&result).ok();
             Ok(success_result(text, structured))
@@ -654,11 +668,7 @@ pub(crate) fn render_search_all(
             // never set. The cap cannot land here at all — its minimum is 1, so an
             // elision always leaves a candidate queried
             // (`the_cap_cannot_elide_every_candidate` in the MCP tests).
-            format!(
-                "No other indexed project was eligible to search for '{query}'. Check \
-                 `cartog_list_projects`: another project must be indexed, not this one, \
-                 not missing, and within any `under`/`lang` given.\n"
-            )
+            format!("Nothing was searched for '{query}'.\n")
         } else if searched == 0 {
             format!(
                 "No project could be searched for '{query}' — none of the {} candidate(s) \
@@ -693,8 +703,40 @@ pub(crate) fn render_search_all(
             out.push_str(&format!("  --db {}\n", printable(&p.db_path)));
         }
     }
-    push_search_all_tail(&mut out, result);
+    push_search_all_tail(&mut out, result, federation);
     out
+}
+
+/// What to do after a cross-project search, including why nothing was searched.
+pub(crate) fn search_all_hint(
+    result: &SearchAllResult,
+    federation: Federation,
+) -> Option<&'static str> {
+    if !result.projects.is_empty() {
+        return Some(if federation.reads_code() {
+            "Next: pass a project's `root` as `project` to cartog_refs (instead of grep) to find \
+             who calls or uses a symbol there, or to cartog_context to see how it works."
+        } else {
+            "Next: run `cartog refs <symbol> --db <db_path>` in a shell to find who calls or uses \
+             a symbol in that project."
+        });
+    }
+    if result.queried == 0 {
+        return Some(
+            "No other indexed project was eligible to search. Check `cartog_list_projects`: \
+             another project must be indexed, not this one, not missing, and within any \
+             `under`/`lang` given.",
+        );
+    }
+    if result.queried == result.unreadable.len() + result.unreadable_omitted {
+        return Some(
+            "No project could be read, so this does not mean there is no match: see `unreadable`.",
+        );
+    }
+    let no_name_matched = !result.semantic && result.omitted_by_budget == 0;
+    (no_name_matched && federation.reads_code()).then_some(
+        "Only symbol names were searched. For a question or a topic, retry with `semantic: true`.",
+    )
 }
 
 pub(crate) fn printable_all(names: &[String]) -> Vec<String> {
@@ -714,8 +756,12 @@ pub(crate) fn push_project_heading(out: &mut String, p: &ProjectMatches) {
     }
 }
 
-/// What was not searched or not shown, appended to either rendering.
-pub(crate) fn push_search_all_tail(out: &mut String, result: &SearchAllResult) {
+/// What was not searched or not shown, then the next step, appended to either rendering.
+pub(crate) fn push_search_all_tail(
+    out: &mut String,
+    result: &SearchAllResult,
+    federation: Federation,
+) {
     if !result.unreadable.is_empty() {
         let total = result.unreadable.len() + result.unreadable_omitted;
         out.push_str(&format!(
@@ -754,5 +800,8 @@ pub(crate) fn push_search_all_tail(out: &mut String, result: &SearchAllResult) {
                 MAX_NAMED_PROJECTS
             ),
         ));
+    }
+    if let Some(hint) = search_all_hint(result, federation) {
+        out.push_str(&format!("\n{hint}\n"));
     }
 }

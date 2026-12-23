@@ -18,7 +18,7 @@ set -euo pipefail
 #   3. The project is cartog-configured — the same three consent signals as
 #      ensure_indexed.sh (CARTOG_AUTO_INIT, a .cartog.toml up to the git root,
 #      an existing DB file) plus an explicit CARTOG_DB. An unconfigured repo
-#      gets no cartog output of any kind.
+#      gets no update notice.
 #   4. installed < pin. Equal or ahead (a deliberate manual install) is left alone.
 #   5. This (installed, pin) pair has not been announced in the last 24 hours,
 #      across all windows and projects (marker file in the cartog cache dir).

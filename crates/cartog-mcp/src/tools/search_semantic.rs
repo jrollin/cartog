@@ -11,7 +11,9 @@ use cartog_rag::provider::EmbeddingProvider;
 use cartog_rag::search::{KindFilter, SearchTuning};
 use cartog_registry::ProjectRow;
 
-use super::search::{assemble_into, printable_all, push_project_heading, push_search_all_tail};
+use super::search::{
+    assemble_into, printable_all, push_project_heading, push_search_all_tail, search_all_hint,
+};
 use crate::types::*;
 use crate::*;
 use cartog_core::printable;
@@ -112,7 +114,8 @@ pub(crate) fn search_all_semantic(
         })
         .collect();
 
-    let result = assemble_into(base, projects, unreadable, skipped, queried);
+    let mut result = assemble_into(base, projects, unreadable, skipped, queried);
+    result.hint = search_all_hint(&result, Federation::Full).map(str::to_string);
     let text = clamp_text(render_semantic(&result, ask.query), mcp_max_bytes());
     let structured = serde_json::to_value(&result).ok();
     Ok(success_result(text, structured))
@@ -123,11 +126,7 @@ pub(crate) fn render_semantic(result: &SearchAllResult, query: &str) -> String {
         .queried
         .saturating_sub(result.unreadable.len() + result.unreadable_omitted);
     let mut out = if result.queried == 0 {
-        format!(
-            "No other indexed project was eligible to search for '{query}'. Check \
-             `cartog_list_projects`: another project must be indexed, not this one, not \
-             missing, and within any `under`/`lang` given.\n"
-        )
+        format!("Nothing was searched for '{query}'.\n")
     } else if searched == 0 {
         format!(
             "No project could be searched for '{query}' — none of the {} candidate(s) could \
@@ -181,6 +180,6 @@ pub(crate) fn render_semantic(result: &SearchAllResult, query: &str) -> String {
             ),
         ));
     }
-    push_search_all_tail(&mut out, result);
+    push_search_all_tail(&mut out, result, Federation::Full);
     out
 }

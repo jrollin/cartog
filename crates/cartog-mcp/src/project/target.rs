@@ -17,8 +17,8 @@ use super::path::{canonical, expand_tilde};
 use super::resolve_project;
 use crate::federation::ENABLE_CODE_ACCESS;
 use crate::{
-    clamp_text, mcp_err, mcp_max_bytes, normalize_path, CallToolResult, Federation, SEED_BANNER,
-    SEED_FIX,
+    clamp_text, mcp_err, mcp_max_bytes, normalize_path, CallToolResult, Federation, HINT_KEY,
+    SEED_BANNER, SEED_FIX, WARNING_KEY,
 };
 
 const DAY_SECS: i64 = 86_400;
@@ -312,7 +312,8 @@ impl Target {
             printable(&root)
         );
         let age = foreign.last_indexed.map(|at| now_secs().saturating_sub(at));
-        if let Some(days) = age.map(|secs| secs / DAY_SECS).filter(|days| *days >= 1) {
+        let days_old = age.map(|secs| secs / DAY_SECS).filter(|days| *days >= 1);
+        if let Some(days) = days_old {
             header.push_str(&format!(" Last indexed {days} day(s) ago."));
         }
         if let Some(note) = &self.note {
@@ -325,18 +326,30 @@ impl Target {
             .map(|t| t.text.clone())
             .unwrap_or_default();
         // `cartog_index` would index this server's project, not this one.
-        let body = if body.starts_with(SEED_BANNER) {
-            let fix = format!("Run `cartog index .` in {} to update it.", printable(&root));
-            body.replacen(SEED_FIX, &fix, 1)
-        } else {
-            body
+        let fix = format!("Run `cartog index .` in {} to update it.", printable(&root));
+        let refit = |message: String| {
+            if message.starts_with(SEED_BANNER) {
+                message.replacen(SEED_FIX, &fix, 1)
+            } else {
+                message
+            }
         };
+        let body = refit(body);
         let text = clamp_text(format!("{header}\n{body}"), mcp_max_bytes());
         result.content = vec![rmcp::model::ContentBlock::text(text)];
         if let Some(serde_json::Value::Object(map)) = result.structured_content.as_mut() {
             let mut project = serde_json::json!({ "name": foreign.name, "root": root });
             if let Some(note) = &self.note {
                 project["note"] = note.clone().into();
+            }
+            if let Some(days) = days_old {
+                project["days_since_indexed"] = days.into();
+            }
+            if let Some(serde_json::Value::String(hint)) = map.get_mut(HINT_KEY) {
+                hint.push_str(" Pass the same `project` on follow-up calls.");
+            }
+            if let Some(serde_json::Value::String(warning)) = map.get_mut(WARNING_KEY) {
+                *warning = refit(std::mem::take(warning));
             }
             map.insert("project".to_string(), project);
         }

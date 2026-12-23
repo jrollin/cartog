@@ -61,7 +61,14 @@ With full cross-project access, every read tool except `cartog_list_projects` an
 
 **`file` arguments** (`cartog_outline`, `cartog_deps`, `cartog_search`) are relative to the project root. An absolute or `~` path inside the root also works. A path outside it is an error, which names the owning project when cross-project access is on. Source bodies and git history are read from the launch folder.
 
-**Workspace folder.** When the launch folder is not a git repository, has no index and holds indexed projects, the server says so in its instructions and in empty results. It lists the projects and how to reach them, and does not advise `cartog init` or `cartog index` there.
+**Messages (`hint`, `warning`).** Some clients, Claude Code among them, show the model `structuredContent` only. So the messages of the text block are also there, each field present only when there is something to say:
+
+| Field | Says |
+|-------|------|
+| `hint` | The next tool to call, why nothing was searched or found, similar symbol names, or how many results were cut |
+| `warning` | Why the answer may be old: pending file changes or embeddings, or a worktree index still copied from the main checkout. In `cartog_stats`, also an oversized WAL |
+
+**Workspace folder.** When the launch folder is not a git repository, has no index and holds indexed projects, the server says so in its instructions, in `cartog_stats` and in empty results. The Claude Code plugin also says it at session start. It lists the projects and how to reach them, and does not advise `cartog init` or `cartog index` there.
 
 ### Enabling the cross-project tools
 
@@ -111,7 +118,7 @@ The read tools `cartog_search`, `cartog_map`, `cartog_changes`, `cartog_stats`, 
 - An ambiguous or unknown value is an error that lists candidates.
 - The answer starts with `Project <name> (<root>): file paths are relative to that root.` plus the
   age of the index when it is over a day old.
-- `structuredContent` carries `project: { name, root, note? }`.
+- `structuredContent` carries `project: { name, root, note?, days_since_indexed? }`.
 - A project embedded with another model, or with no embeddings, is searched by keyword only. The
   answer says so in a `Keyword-only search:` note.
 - The `⚠️` staleness banner of `--watch` describes this server's project only.

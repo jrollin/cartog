@@ -9,6 +9,8 @@ set -euo pipefail
 #       background subshell and exit 0 fast. MCP won't have cartog this
 #       session — it will pick up next session. /cartog-install repairs
 #       on demand.
+#   F2a. Without consent to index: name the indexed projects under a workspace
+#       folder, or hint at `cartog init` on a TTY, then exit 0.
 #   F3. Drift warning if the installed binary doesn't match plugin.json
 #       (model-facing; the user-visible notice is drift_notice.sh, a sibling
 #       SessionStart command).
@@ -505,12 +507,43 @@ if ! command -v cartog >/dev/null 2>&1; then
     exit 0
 fi
 
+# Workspace folder: no index and no git root here, but indexed projects below.
+# Tell the model before its first search; the count comes from `cartog stats`.
+# Skipped below 0.39.0: those never print it, and `stats` before 0.30.2 creates
+# an index, which would count as consent. Returns 1 when there is nothing to say.
+announce_workspace() {
+    [ -z "$GIT_ROOT" ] || return 1
+    local count version
+    version="$(cartog --version 2>/dev/null | head -n 1 | sed -E 's/^cartog ([^ ]+).*/\1/')" || version=""
+    [ -n "$version" ] || return 1
+    if version_lt "$version" "0.39.0"; then return 1; fi
+    count="$(cartog stats 2>/dev/null | sed -n 's/.*holds \([0-9][0-9]*\) indexed project(s).*/\1/p' | head -n 1)" || count=""
+    [ -n "$count" ] || return 1
+    echo "cartog: this folder has no index of its own but holds $count indexed project(s). Use cartog, not grep, to find and trace code in them."
+    # Claude Code exports the plugin's `federated` option to its hooks.
+    case "$(printf '%s' "${CLAUDE_PLUGIN_OPTION_FEDERATED:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on)
+            echo "- Project known: pass \`project\` (its folder name) to cartog_context (how does X work), cartog_search (where is X) or cartog_refs (who calls X)."
+            echo "- Project unknown: cartog_search_all, by symbol name, or with \`semantic: true\` for a topic."
+            ;;
+        *)
+            echo "- The plugin's MCP tools cannot read them: its \"Cross-project tools\" option is off. The user can turn it on in /plugin."
+            echo "- Until then, in a shell: \`cartog search <name> --all --under .\` finds a symbol, \`cartog rag search \"<question>\" --all --under .\` a topic; then \`cd\` into the project and run \`cartog refs <name>\`."
+            ;;
+    esac
+    echo "- Do not run \`cartog init\` or \`cartog index\` in this folder."
+}
+
 # F2a: config gate. If `.cartog.toml` is missing, defer indexing on
 # interactive TTY sessions (so the agent can ask the user before running
-# `cartog init`). Non-TTY sessions (CI, piped scripts) exit silently —
+# `cartog init`). A workspace folder is announced instead, on any session.
+# Other non-TTY sessions (CI, piped scripts) exit silently —
 # auto-indexing with defaults would write to a location the user didn't
 # choose. CARTOG_AUTO_INIT=1 forces indexing regardless.
 if [ "$_has_toml" -ne 1 ]; then
+    if announce_workspace; then
+        exit 0
+    fi
     if [ -t 0 ]; then
         echo "No .cartog.toml found at ${_toml_root}."
         echo "Run \`cartog init\` to scaffold one, then re-launch Claude Code."

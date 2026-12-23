@@ -171,12 +171,11 @@ async fn refs_unknown_name_suggests_near_matches() {
     // The empty-[] did-you-mean branch still returns structuredContent — it is
     // a distinct early-return path in tool_response_named, and a schema-bearing
     // tool must carry structuredContent even when the result is empty.
+    let structured = result.structured_content.expect("structuredContent");
+    let hint = structured["hint"].as_str().unwrap_or_default();
     assert!(
-        result
-            .structured_content
-            .as_ref()
-            .is_some_and(serde_json::Value::is_object),
-        "did-you-mean response keeps object-typed structuredContent"
+        hint.contains("Did you mean") && hint.contains("helper"),
+        "the suggestion reaches structuredContent: {structured}"
     );
 }
 

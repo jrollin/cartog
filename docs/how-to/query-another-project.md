@@ -23,7 +23,9 @@ cd ~/work/orders && cartog init && cartog index --rag
 `--rag` also builds the embeddings used by semantic search. Drop it for keyword search only.
 
 Do not run `cartog init` or `cartog index` in `~/work`. That would put every repository into one
-graph. cartog does not advise it there: it lists the indexed projects and how to reach them.
+graph. cartog does not advise it there: it lists the indexed projects and how to reach them. The
+Claude Code plugin tells the agent the same at session start, so it can use cartog from its first
+search.
 
 ### 2. Turn on cross-project access
 
@@ -64,7 +66,13 @@ cartog_search_all { "query": "CreateOrder" }
 cartog_search_all { "query": "retry a failed payment", "semantic": true }
 ```
 
-The first matches symbol names. The second searches by meaning, see
+Then ask who uses what you found, in that project:
+
+```text
+cartog_refs { "name": "CreateOrder", "project": "~/work/orders" }
+```
+
+The first search matches symbol names. The second searches by meaning, see
 [semantic search across projects](#search-by-meaning).
 
 ### 5. Keep the indexes fresh

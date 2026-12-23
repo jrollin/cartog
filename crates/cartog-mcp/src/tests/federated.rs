@@ -180,3 +180,23 @@ async fn a_names_only_server_refuses_semantic_search_and_says_how_to_enable_it()
     assert!(err.contains("plugin's \"federated\" option"), "{err}");
     assert!(err.contains("cartog serve --federated"), "{err}");
 }
+
+#[test]
+fn instructions_route_cross_project_search_by_access() {
+    let text = |federated| server(federated).instructions();
+
+    assert!(!text(Federation::Off).contains("cartog_search_all"));
+    let names = text(Federation::Names);
+    assert!(names.contains("cartog_search_all"), "{names}");
+    assert!(!names.contains("semantic: true"), "{names}");
+    let full = text(Federation::Full);
+    assert!(full.contains("cartog_search_all"), "{full}");
+    assert!(full.contains("semantic: true"), "{full}");
+}
+
+#[test]
+fn instructions_prefer_refs_over_grep_after_a_match() {
+    let text = server(Federation::Off).instructions();
+
+    assert!(text.contains("cartog_refs lists its callers"), "{text}");
+}

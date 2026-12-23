@@ -485,6 +485,9 @@ pub(crate) struct SearchAllResult {
     /// Up to 10 names of the projects counted by `more_projects`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) more_project_names: Vec<String>,
+    /// What to call next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hint: Option<String>,
 }
 
 fn is_zero_usize(n: &usize) -> bool {

@@ -188,6 +188,8 @@ async fn projects_are_grouped_and_ordered_by_similarity_after_one_embedding() {
     assert!(text.contains("has no embeddings"), "{text}");
     assert!(text.contains("near_canary — svc.py:1"), "{text}");
     assert!(value.get("note").is_none(), "{value}");
+    let hint = value["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("cartog_refs"), "{value}");
 }
 
 #[tokio::test]
@@ -281,7 +283,7 @@ async fn without_semantic_the_answer_is_the_name_search_and_embeds_nothing() {
             .map(String::as_str)
             .collect();
         top.sort_unstable();
-        assert_eq!(top, ["projects", "queried", "registry_available"]);
+        assert_eq!(top, ["hint", "projects", "queried", "registry_available"]);
     }
     assert_eq!(queries.load(Ordering::SeqCst), 0);
 }

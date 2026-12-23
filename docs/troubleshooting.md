@@ -363,7 +363,7 @@ This is the plugin's SessionStart `drift_notice.sh` hook: it compares the instal
 user-visible notice in the terminal. It appears at most once per day for a
 given (installed version, plugin pin) pair, and only in a cartog-configured
 project (a `.cartog.toml`, an existing index, or `CARTOG_AUTO_INIT` set);
-unconfigured projects get no cartog output at all.
+unconfigured projects get no update notice.
 
 For most users no action is needed: the SessionStart hook automatically arms
 the pinned update, and it applies at the next safe boundary (this session's

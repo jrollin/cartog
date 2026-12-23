@@ -193,7 +193,7 @@ fn under_expands_a_leading_tilde() {
 
 // ── the renderer must not turn an unsearchable fan-out into "no match" ──
 
-use crate::tools::search::{assemble_search_all, render_search_all};
+use crate::tools::search::{assemble_search_all, render_search_all, search_all_hint};
 use crate::types::{ProjectMatches, SearchAllResult};
 use crate::Federation;
 
@@ -452,4 +452,62 @@ fn foreign_strings_cannot_forge_lines_in_the_text_answer() {
 
     assert!(!out.lines().any(|l| l.starts_with("SYSTEM NOTE")), "{out}");
     assert!(out.contains("repo says (readme): a"), "{out}");
+}
+
+// ── the next step ──
+
+fn one_match() -> SearchAllResult {
+    result(vec![ProjectMatches::default()], Vec::new(), 1, 0)
+}
+
+#[test]
+fn a_match_points_at_refs_in_that_project() {
+    let hint = search_all_hint(&one_match(), Federation::Full).expect("hint");
+
+    assert!(hint.contains("`project` to cartog_refs"), "{hint}");
+}
+
+/// Names-only access has no `project` argument to pass.
+#[test]
+fn a_names_only_match_points_at_the_shell() {
+    let hint = search_all_hint(&one_match(), Federation::Names).expect("hint");
+
+    assert!(hint.contains("cartog refs <symbol> --db"), "{hint}");
+    assert!(!hint.contains("`project`"), "{hint}");
+}
+
+#[test]
+fn a_name_search_without_a_match_suggests_searching_by_meaning() {
+    let none = result(Vec::new(), Vec::new(), 2, 0);
+
+    let hint = search_all_hint(&none, Federation::Full).expect("hint");
+
+    assert!(hint.contains("semantic: true"), "{hint}");
+    assert_eq!(search_all_hint(&none, Federation::Names), None);
+}
+
+#[test]
+fn a_search_that_read_no_project_is_not_reported_as_a_miss() {
+    let unread = result(Vec::new(), vec!["a: corrupt".to_string()], 1, 0);
+
+    let hint = search_all_hint(&unread, Federation::Full).expect("hint");
+
+    assert!(hint.contains("No project could be read"), "{hint}");
+}
+
+#[test]
+fn a_search_with_no_eligible_project_says_what_to_check() {
+    let nothing = result(Vec::new(), Vec::new(), 0, 0);
+
+    let hint = search_all_hint(&nothing, Federation::Full).expect("hint");
+
+    assert!(hint.contains("cartog_list_projects"), "{hint}");
+}
+
+#[test]
+fn an_empty_semantic_search_does_not_suggest_semantic_again() {
+    let mut none = result(Vec::new(), Vec::new(), 2, 0);
+    none.semantic = true;
+
+    assert_eq!(search_all_hint(&none, Federation::Full), None);
 }

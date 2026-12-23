@@ -83,6 +83,37 @@ async fn no_surface_advises_indexing_a_folder_of_indexed_projects() {
     );
 }
 
+/// Claude Code shows the model `structuredContent` only.
+#[tokio::test]
+#[serial_test::serial]
+async fn the_workspace_advice_reaches_structured_content() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let _env = RegistryEnv::isolated(dir.path());
+    register(dir.path(), "billing");
+    let server = degraded_in(dir.path()).detect_workspace();
+
+    let map = server
+        .cartog_map(Parameters(MapParams {
+            limit: None,
+            project: None,
+        }))
+        .await
+        .expect("map");
+    let stats = server
+        .cartog_stats(Parameters(StatsParams::default()))
+        .await
+        .expect("stats");
+
+    for result in [map, stats] {
+        let structured = result.structured_content.expect("structured");
+        let hint = structured["hint"].as_str().unwrap_or_default();
+        assert!(
+            hint.contains("1 indexed project(s): billing"),
+            "{structured}"
+        );
+    }
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn a_federated_server_points_at_its_cross_project_tools() {
